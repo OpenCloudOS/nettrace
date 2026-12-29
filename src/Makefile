@@ -9,7 +9,7 @@ prog-anettrace-origin = \
 		$(utils)/bpf_utils.c \
 	trace.c trace_load.c trace_probe.c output.c trace_tracing.c traffic.c traffic_display.c \
 		traffic_history.c \
-		analysis.c trace_group.c perfetto_export.c trace_capture.c \
+		analysis.c trace_group.c perfetto_export.c trace_capture.c tcpdump.c pcapng.c \
 		perfetto_config.c perfetto_trim.c capture_queue.c dropreason.c rstreason.c
 prog-anettrace	= $(prog-anettrace-origin) anettrace.c
 

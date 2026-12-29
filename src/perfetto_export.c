@@ -19,6 +19,7 @@
 #include "dropreason.h"
 #include "perfetto_export.h"
 #include "perfetto_trim.h"
+#include "tcpdump.h"
 #include "rx_context.h"
 
 #ifndef CLOCK_BOOTTIME
@@ -2963,6 +2964,7 @@ static void write_clock_snapshot(void)
 		return;
 	}
 	monotonic_ns = timespec_to_ns(&monotonic);
+	tcpdump_clock(monotonic_ns, timespec_to_ns(&realtime));
 	if (export_file) {
 		const char *mode = trace_ctx.args.trace_detail ? "detail" :
 				   (trace_ctx.args.trace_tags ? "tags" : "compact");
@@ -3930,6 +3932,67 @@ void perfetto_export_event(const void *data, int cpu, u32 size)
 	perfetto_export_event_now(data, cpu, size);
 }
 
+/* Record only wire boundaries and proven application I/O. The socket owner
+ * and current RX context can both differ from the reader of this packet. */
+static void observe_tcpdump_packet(const detail_event_t *detail, const trace_t *trace)
+{
+	const packet_t *pkt = &detail->pkt;
+	struct packet_evidence e = { .time_ns = pkt->ts };
+	struct packet_key *key = &e.key;
+
+	if (pkt->proto_l4 != IPPROTO_TCP && pkt->proto_l4 != IPPROTO_UDP)
+		return;
+	if (detail->key && detail->key_generation)
+		e.packet_id = packet_id(pkt, detail->key, detail->key_generation);
+	if (trace_is_rx_copy(trace)) {
+		if (!e.packet_id || (detail->io_role != 2 && detail->io_role != 3))
+			return;
+		e.stage = PACKET_APP_RX;
+	} else {
+		if (detail->direction == PACKET_DIRECTION_TX &&
+		    !strcmp(trace->name, "dev_hard_start_xmit")) {
+			e.stage = PACKET_TX;
+		} else if (detail->direction == PACKET_DIRECTION_RX && e.packet_id &&
+			   flow_packet_anchor(trace, pkt->proto_l4, detail->direction)) {
+			e.stage = PACKET_RX;
+		} else {
+			return;
+		}
+		if (pkt->proto_l3 == ETH_P_IP && pkt->ip_id_valid) {
+			key->version = 4;
+			key->ip_id = pkt->l3.ipv4.id;
+			memcpy(key->src, &pkt->l3.ipv4.saddr, 4);
+			memcpy(key->dst, &pkt->l3.ipv4.daddr, 4);
+#ifndef NT_DISABLE_IPV6
+		} else if (pkt->proto_l3 == ETH_P_IPV6) {
+			key->version = 6;
+			memcpy(key->src, pkt->l3.ipv6.saddr, 16);
+			memcpy(key->dst, pkt->l3.ipv6.daddr, 16);
+#endif
+		} else {
+			return;
+		}
+		key->length = pkt->pkt_len;
+		key->protocol = pkt->proto_l4;
+		key->sport = ntohs(pkt->l4.min.sport);
+		key->dport = ntohs(pkt->l4.min.dport);
+		if (pkt->proto_l4 == IPPROTO_TCP) {
+			key->seq = pkt->l4.tcp.seq;
+			key->ack = pkt->l4.tcp.ack;
+			key->flags = pkt->l4.tcp.flags;
+		}
+	}
+	if (detail->io_start_ts && !detail->io_multiple &&
+	    (e.stage == PACKET_APP_RX || (e.stage == PACKET_TX &&
+	     (detail->io_role == 1 || detail->io_role == 4)))) {
+		e.pid = detail->io_tgid;
+		e.tid = detail->io_tid;
+		if (e.pid == detail->tgid && e.tid == detail->tid)
+			memcpy(e.task, detail->task, sizeof(e.task));
+	}
+	tcpdump_observe(&e);
+}
+
 static void perfetto_export_event_now(const void *data, int cpu, u32 size)
 {
 	const detail_event_t *detail = data;
@@ -4064,6 +4127,8 @@ static void perfetto_export_event_now(const void *data, int cpu, u32 size)
 		}
 	} else {
 		struct flow_state *flow = flow_from_packet(detail, trace);
+		if (trace_ctx.args.tcpdump)
+			observe_tcpdump_packet(detail, trace);
 		export_packet_io_link(detail, flow);
 		if (export_file)
 			export_packet_event(detail, trace, cpu, size);
@@ -4116,6 +4181,7 @@ void perfetto_export_mark_capture_end(void)
 	now = timespec_to_ns(&monotonic);
 	pthread_mutex_lock(&export_lock);
 	capture_end_ns = now;
+	tcpdump_stop(now);
 	pthread_mutex_unlock(&export_lock);
 }
 

@@ -136,6 +136,7 @@ typedef struct trace_args {
 	char *tcp_flags;
 	char *perfetto_events;
 	bool capture_trace;
+	bool tcpdump;
 	bool verifier_stats;
 	bool system_trace_only;
 	bool ring_buffer;

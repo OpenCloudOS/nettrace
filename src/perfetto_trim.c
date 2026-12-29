@@ -564,7 +564,7 @@ void perfetto_window_close(struct perfetto_window *window)
 
 /* Android has no general-purpose /tmp. Use the output filesystem and unlink
  * immediately so cancellation or a process crash cannot leave stale segments. */
-static int open_segment(const char *path, FILE **file)
+int capture_tempfile(const char *path, FILE **file)
 {
 	char name[PATH_MAX];
 	int fd, err;
@@ -590,9 +590,9 @@ int perfetto_window_open(struct perfetto_window *window, const char *path,
 
 	memset(window, 0, sizeof(*window));
 	window->span_ns = span_ns;
-	err = open_segment(path, &window->current);
+	err = capture_tempfile(path, &window->current);
 	if (!err)
-		err = open_segment(path, &window->previous);
+		err = capture_tempfile(path, &window->previous);
 	if (err)
 		perfetto_window_close(window);
 	return err;

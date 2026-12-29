@@ -119,6 +119,7 @@ static int perf_buffer__poll(struct perf_buffer *p, int timeout) {
 static void perf_buffer__free(struct perf_buffer *p) { (void)p; released++; }
 static void perfetto_export_tick(void) {}
 static int poll_timeout(int err) { (void)err; return 1; }
+static bool tcpdump_failed(void) { return false; }
 ''' + helpers.function(source, "trace_poll")
         result = self.run_source(code, r'''
 printf("%d ", trace_poll());

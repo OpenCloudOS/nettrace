@@ -255,6 +255,15 @@ int main(int argc, char **argv) {
         if (waitpid(-1, &status, WNOHANG) != -1 || errno != ECHILD) return 5;
         return 1;
     }
+    if (getenv("COMPANION_FAILED")) {
+        /* A foreign file can appear between reservation and open. */
+        FILE *other = fopen(trace_capture_network_path(), "wb");
+        if (!other) return 4;
+        fputs("keep", other);
+        fclose(other);
+        trace_capture_cancel_startup();
+        return 0;
+    }
     if (getenv("FINISH_DELAY")) {
         sleep(atoi(argv[2]));
         trace_capture_stop();
@@ -583,6 +592,16 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         self.assertTrue(self.output.read_bytes().startswith(b"network\x0a"))
         self.assert_clean()
 
+    def test_failed_companion_discards_only_owned_startup_files(self):
+        self.env.update(COMBINED="1", COMPANION_FAILED="1")
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.output.exists())
+        other = Path(str(self.output) + ".anettrace.tmp")
+        self.assertEqual(other.read_bytes(), b"keep")
+        other.unlink()
+        self.assert_clean()
+
     def test_network_preparation_overlaps_perfetto_startup(self):
         prepared = self.base / "prepared"
         self.env.update(COMBINED="1", FAKE_MODE="wait-network", NETWORK_PREPARED=str(prepared))
@@ -858,7 +877,7 @@ class SystemOnlyCliTest(CaptureTestCase):
     def test_network_options_rejected(self):
         self.assertNotEqual(os.geteuid(), 0, "CLI regression must run without root")
         for flags in (["--traffic"], ["--uid", "10000"], ["--trace-detail"],
-                      ["--connect-diagnostics"], ["--dport", "443"]):
+                      ["--connect-diagnostics"], ["--tcpdump"], ["--dport", "443"]):
             result = subprocess.run(self.command() + flags, env=self.env,
                                     capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)

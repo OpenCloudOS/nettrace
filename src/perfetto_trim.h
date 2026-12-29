@@ -16,6 +16,7 @@ struct perfetto_window {
 	struct byte_buffer *pending;
 };
 
+int capture_tempfile(const char *path, FILE **file);
 int perfetto_window_open(struct perfetto_window *window, const char *path,
 			 uint64_t span_ns);
 int perfetto_window_write(struct perfetto_window *window, uint64_t now_ns,

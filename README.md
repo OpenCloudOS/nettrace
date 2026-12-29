@@ -18,7 +18,7 @@
 ### Android arm64
 
 ```sh
-version=0.10.1
+version=0.10.2
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/anettrace-${version}-android-arm64-dual"
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/SHA256SUMS"
 grep " anettrace-${version}-android-arm64-dual$" SHA256SUMS | shasum -a 256 -c -
@@ -80,6 +80,9 @@ python3 -m venv .venv
 # 极简网络标签
 ./anettrace --capture-trace --trace-tags --uid 10187 --duration 15 --output tags.pftrace
 
+# 同步抓取所有接口的完整包，生成 app.pftrace 和 app.pcapng
+./anettrace --capture-trace --tcpdump --uid 10187 --duration 120 --output app.pftrace
+
 # 持续抓取，Ctrl+C 后保存最近 30 秒
 ./anettrace --capture-trace --ring-buffer --uid 10187 --duration 30 --output recent.pftrace
 ```
@@ -90,6 +93,14 @@ python3 -m venv .venv
 adb shell /data/local/tmp/anettrace --capture-trace --system-trace-only \
   --duration 10 --output /data/local/tmp/system.pftrace
 ```
+
+## 同步抓取 tcpdump
+
+设备端联合采集加 `--tcpdump` 后，Anettrace 从 `PATH` 启动支持 `--immediate-mode` 的 tcpdump，使用 `-i any -s 0` 抓取所有接口的完整报文。**`--uid`、`--tid` 等条件只限制 Anettrace 证据，pcapng 可能含其他应用的数据和敏感内容。** 默认不开启，仅系统模式不支持。
+
+NetworkToolbox 只需启动一次 Anettrace。等待 `begin trace...` 后进行测试，定时结束或向 Anettrace 发送 SIGINT / SIGTERM。等待进程退出，再取回 `--output` 指定的轨迹和同名 `.pcapng`。传目录或省略路径时可读取日志中的 `combined trace:` 和 `pcapng:`。两份文件都应使用新路径。环形模式保留最近的时长窗口。退出码非零表示采集未完整成功，即使已有输出也应提示用户检查日志。
+
+停止后设备端按时间和有方向的五元组匹配 TCP/UDP，核对 IP 长度、IPv4 ID 和 TCP 序列号、确认号、标记位。发送端取实际提交线程，接收端沿同一报文实例查找应用复制或释放线程。Wireshark 可用 `frame.comment contains "NetWorker"` 或 `frame.comment contains "tid=1234)"` 过滤。缺少证据显示 `unknown`，多个线程冲突显示 `ambiguous`。未匹配、分片、聚合或其他协议的包仍保留。原始数据只临时写入匿名文件，需预留合并期间的存储空间。
 
 ## 必要说明
 

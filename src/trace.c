@@ -18,6 +18,7 @@
 #include "traffic.h"
 #include "capture_queue.h"
 #include "trace_capture.h"
+#include "tcpdump.h"
 
 trace_context_t trace_ctx = {
 	.mode = TRACE_MODE_TIMELINE,
@@ -1865,7 +1866,7 @@ int trace_poll()
 			capture_queue_tick();
 		else
 			perfetto_export_tick();
-		if (poll_timeout(err))
+		if (tcpdump_failed() || poll_timeout(err))
 			break;
 	}
 	if (capture_async || trace_ctx.args.perfetto_events) {
