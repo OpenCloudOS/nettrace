@@ -171,6 +171,8 @@ typedef struct {
 	u64 io_task;
 	u64 io_socket_key;
 	u32 io_socket_generation;
+	u32 ingress_cpu;
+	u64 ingress_ts;
 } perfetto_packet_instance_t;
 
 struct {
@@ -745,6 +747,30 @@ __attribute__((noinline)) u32 perfetto_packet_generation(u64 key, bool release, 
 	if (release || (udp_consume && _C(skb, users.refs.counter) == 1))
 		packet->released = true;
 	return packet->generation;
+}
+
+/* The normal transport entry wins. Only a subsequent application read
+ * on this exact skb generation may consume an otherwise unused timestamp. */
+static __always_inline void perfetto_take_ingress(detail_event_t *detail,
+						  u64 key, u16 func)
+{
+	bool transport = func == INDEX_udp_rcv || func == INDEX_udpv6_rcv ||
+			 func == INDEX_tcp_v4_rcv || func == INDEX_tcp_v6_rcv;
+	perfetto_packet_instance_t *packet;
+	u64 ts;
+
+	if (!transport && detail->io_role != 2 && detail->io_role != 3)
+		return;
+	packet = bpf_map_lookup_elem(&m_perfetto_packets, &key);
+	if (!packet || !detail->key_generation ||
+	    packet->generation != detail->key_generation)
+		return;
+	ts = packet->ingress_ts;
+	packet->ingress_ts = 0;
+	if (transport || !ts || ts >= detail->pkt.ts || detail->pkt.ts - ts > 1000000000ULL)
+		return;
+	detail->ingress_age_ns = detail->pkt.ts - ts;
+	detail->ingress_cpu = packet->ingress_cpu;
 }
 
 /* tcp_skb_entail can run before an IP header exists. Retain the observed
@@ -1365,6 +1391,9 @@ out:
 		perfetto_record_identity(detail, (u64)info->sk, (u64)skb,
 			(u32)info->func | ((u32)info->func_status << 16) |
 			((u32)info->is_return << 24));
+		if (args->rx_ingress && skb && direction == PACKET_DIRECTION_RX &&
+		    (detail->io_role != 2 || info->sk))
+			perfetto_take_ingress(detail, (u64)skb, info->func);
 	}
 #ifdef __PROG_TYPE_TRACING
 	e->key = skb ? (u64)(void *)_(skb) : (u64)(void *)_(info->sk);

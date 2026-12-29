@@ -94,6 +94,29 @@ static inline int default_handle_entry(context_info_t *info);
 
 #include "core.c"
 
+#ifndef NO_BTF
+/* Keep an independent receive observation for a live, already tracked skb.
+ * Never create identities or attribute socket ownership in this raw hook. */
+SEC("raw_tp/netif_receive_skb")
+int anettrace_ingress(u64 *ctx)
+{
+	bpf_args_t *args = (void *)CONFIG();
+	u64 key = ctx[0];
+	struct sk_buff *skb = (void *)key;
+	perfetto_packet_instance_t *packet;
+
+	if (!args || !args->ready || !args->rx_ingress || !key)
+		return 0;
+	packet = bpf_map_lookup_elem(&m_perfetto_packets, &key);
+	if (packet && !packet->released && packet->head &&
+	    packet->head == (u64)_C(skb, head)) {
+		packet->ingress_cpu = bpf_get_smp_processor_id();
+		packet->ingress_ts = bpf_ktime_get_ns();
+	}
+	return 0;
+}
+#endif
+
 static __always_inline u64 get_ret_key(int func)
 {
 	return (bpf_get_current_pid_tgid() << 32) + func;

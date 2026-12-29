@@ -101,6 +101,10 @@ static struct { network_syscall_event_t event; u64 flow_id; bool active; }
 static size_t pending_syscall_count;
 static u64 native_ring_window_ns, native_ring_latest_ns;
 static trace_t receive = {.name="tcp_recvmsg"};
+static struct native_track *native_global_track(void) {
+    static struct native_track metadata = {.uuid=300};
+    return &metadata;
+}
 static struct native_track *native_thread_track(u32 p,u32 t,const char *s) { return &thread_track; }
 static struct native_track *native_thread_net_track(u32 p,u32 t,const char *s) { return &thread_track; }
 static struct native_track *native_socket_track(u64 id,u32 p,const char *s) { return &socket_track; }
@@ -136,7 +140,8 @@ static void native_packet_overview_queue(const detail_event_t *detail, u64 flow_
             "format_packet_flow_label", "flow_protocol_name", "packet_submission_ids",
             "flow_packet_anchor", "packet_trace_terminal", "trace_is_rx_copy",
             "flow_link_socket", "pending_io_emit_start",
-            "pending_io_finish", "export_packet_io_link", "native_export_packet_event",
+            "pending_io_finish", "export_packet_io_link", "native_export_ingress",
+            "native_export_packet_event",
             "export_packet_event", "export_rx_handoff", "tcp_state_name",
             "socket_trace_terminal", "native_slice", "native_close_socket_state",
             "native_close_socket", "native_socket_snapshot", "export_socket_snapshot",
@@ -163,6 +168,15 @@ int main(int argc, char **argv) {
     packet.pkt.proto_l3=ETH_P_IP; packet.pkt.proto_l4=IPPROTO_TCP;
     packet.pkt.ts=110; packet.pkt.l4.min.sport=htons(45000); packet.pkt.l4.min.dport=htons(443);
     packet.pkt.ip_id_valid=true; packet.pkt.l3.ipv4.id=4660;
+    if (argc > 3 && !strcmp(argv[3], "ingress")) {
+        trace_t copy={.name="skb_copy_datagram_iter"};
+        trace_ctx.args.trace_detail=false;
+        packet.direction=PACKET_DIRECTION_RX;
+        packet.io_role=2; packet.ingress_age_ns=30; packet.ingress_cpu=3;
+        native_export_packet_event(&packet,&copy,2,sizeof(packet));
+        fclose(native_file); fclose(export_file);
+        return 0;
+    }
     flow.socket_id=socket_instance_id(90,1);
     flow_link_socket(&flow,95);
     flow_link_socket(&flow,96); /* Repeated association is not another edge. */
@@ -323,6 +337,25 @@ int main(int argc, char **argv) {
                     continue
             result.append((ts, event))
         return result
+
+    def test_ingress_retains_kernel_timestamp_and_cpu_without_borrowing_the_reader(self):
+        native, jsonl = self.base / "ingress.bin", self.base / "ingress.jsonl"
+        subprocess.run([str(self.binary), str(native), str(jsonl), "ingress"], check=True)
+        raw = native.read_bytes()
+        length, ts = struct.unpack_from("=IQ", raw)
+        ingress = TrackEvent.FromString(raw[12:12 + length])
+        raw = raw[12 + length:]
+        size, app_ts = struct.unpack_from("=IQ", raw)
+        app = TrackEvent.FromString(raw[12:])
+        self.assertEqual(len(raw), 12 + size)
+        self.assertEqual((ts, app_ts), (80, 110))
+        self.assertEqual(ingress.track_uuid, 300)
+        self.assertNotEqual(ingress.track_uuid, app.track_uuid)
+        self.assertIn("netif_receive_skb", ingress.name)
+        self.assertEqual(self.args(ingress)["stage"], "netif_receive_skb")
+        self.assertEqual(self.args(ingress)["pkt"], self.args(app)["pkt"])
+        self.assertFalse({"sock", "tid", "call", "task", "owner_tid"} & self.args(ingress).keys())
+        self.assertEqual(self.args(ingress)["cpu"], "3")
 
     def test_native_tags_emit_compact_packets_without_arrows_or_glue(self):
         native, jsonl = self.base / "tags.bin", self.base / "tags.jsonl"

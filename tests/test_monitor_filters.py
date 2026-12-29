@@ -71,6 +71,7 @@ static int perfetto_handle_owner(context_info_t *info, struct sock *sk,
 static void network_syscall_bind(context_info_t *info) {}
 static void try_trace_stack(context_info_t *info) {}
 static void perfetto_record_identity(detail_event_t *event, u64 sk, u64 skb, u32 status) {}
+static void perfetto_take_ingress(detail_event_t *event, u64 skb, u16 func) {}
 static u32 perfetto_socket_generation(struct sock *sk, bool create) { return 1; }
 static void get_ret(context_info_t *info) {}
 static void perfetto_io_exit(u16 func) {}

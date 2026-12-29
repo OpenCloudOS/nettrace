@@ -92,6 +92,10 @@ static struct flow_state *flows;
 static size_t flow_count, flow_capacity;
 static u64 flow_serial, tcp_flow_count, udp_flow_count, dns_flow_count;
 static void rx_context_finish(void *context) {}
+static void perfetto_export_ordered(const void *data, int cpu, u32 size) {}
+static int sample_order;
+static void perfetto_order_drain(void *order, u64 through,
+                                 void (*emit)(const void *, int, u32)) {}
 static void native_packet_overview_flush(u64 timestamp, bool finish) {}
 static void native_packet_overview_reset(void) {}
 static void pending_io_finish(struct pending_io *io, u64 timestamp, int result, bool incomplete) {}

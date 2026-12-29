@@ -384,8 +384,15 @@ static int probe_trace_load()
 		libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_jiffies64, NULL) == 1;
 	skel->rodata->capture_trace_mode = trace_ctx.bpf_args.trace_mode;
 #endif
-#ifndef NO_BTF
+#ifdef NO_BTF
+	trace_ctx.bpf_args.rx_ingress = false;
+#else
 	use_shared_kprobe = probe_supports_shared_kprobe();
+	trace_ctx.bpf_args.rx_ingress = trace_ctx.bpf_args.rx_ingress &&
+		!trace_is_invalid(&trace___netif_receive_skb_core) &&
+		libbpf_probe_bpf_prog_type(BPF_PROG_TYPE_RAW_TRACEPOINT, NULL) == 1;
+	bpf_program__set_autoload(skel->progs.anettrace_ingress, trace_ctx.bpf_args.rx_ingress);
+	bpf_program__set_autoattach(skel->progs.anettrace_ingress, false);
 	bpf_program__set_autoattach(skel->progs.__trace_kprobe_shared, false);
 	bpf_program__set_autoattach(skel->progs.__trace_kprobe_sk_shared, false);
 	bpf_program__set_autoattach(skel->progs.__trace_kretprobe_shared, false);
@@ -447,6 +454,18 @@ static int probe_trace_load()
 	}
 	pr_debug("eBPF is loaded successfully\n");
 
+#ifndef NO_BTF
+	if (trace_ctx.bpf_args.rx_ingress) {
+		struct bpf_link *link = bpf_program__attach_raw_tracepoint(
+			skel->progs.anettrace_ingress, "netif_receive_skb");
+		if (libbpf_get_error(link)) {
+			trace_ctx.bpf_args.rx_ingress = false;
+			pr_warn("optional netif_receive_skb backup unavailable\n");
+		} else {
+			probe_track_link(link);
+		}
+	}
+#endif
 	bpf_set_config(skel, bss, trace_ctx.bpf_args);
 
 	for (; i < ARRAY_SIZE(cpus); i++)

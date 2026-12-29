@@ -10,6 +10,59 @@ function = flow_test.function
 class RxCaptureTests(unittest.TestCase):
     run_source = flow_test.FlowIdentityTests.run_source
 
+    def test_ingress_is_consumed_once_only_by_the_same_live_packet(self):
+        core = (ROOT / "src/progs/core.c").read_text()
+        probe = (ROOT / "src/progs/kprobe.c").read_text()
+        packet = re.search(
+            r"typedef struct \{[^{}]*\} perfetto_packet_instance_t;", core).group()
+        helpers = packet + r'''
+typedef long long s64;
+typedef int32_t s32;
+#include "src/progs/shared.h"
+struct sk_buff { u64 head; };
+#define _C(ptr, field) ((ptr)->field)
+static bpf_args_t config = {.ready=true, .rx_ingress=true};
+#define CONFIG() (&config)
+static int m_perfetto_packets;
+static struct sk_buff skb = {.head=44};
+static perfetto_packet_instance_t stored = {.head=44, .generation=7};
+static void *bpf_map_lookup_elem(void *map, const void *key) {
+    return *(const u64 *)key == (u64)&skb ? &stored : NULL;
+}
+static u64 bpf_ktime_get_ns(void) { return 100; }
+static u32 bpf_get_smp_processor_id(void) { return 3; }
+''' + function(probe, "anettrace_ingress") + function(core, "perfetto_take_ingress")
+        result = self.run_source(helpers, r'''
+u64 key = (u64)&skb;
+detail_event_t d = {.key_generation=7, .io_role=2, .pkt.ts=200};
+anettrace_ingress(&key);
+perfetto_take_ingress(&d, key, INDEX_skb_copy_datagram_iter);
+printf("%u %u ", d.ingress_age_ns, d.ingress_cpu);
+d.ingress_age_ns = 0;
+perfetto_take_ingress(&d, key, INDEX_skb_consume_udp);
+printf("%u ", d.ingress_age_ns);
+/* The normal transport event wins, even if the read happens later. */
+u16 transports[] = {INDEX_udp_rcv, INDEX_udpv6_rcv, INDEX_tcp_v4_rcv, INDEX_tcp_v6_rcv};
+for (unsigned i=0;i<4;i++) {
+    anettrace_ingress(&key);
+    d.io_role=0;
+    perfetto_take_ingress(&d, key, transports[i]);
+    d.io_role=3;
+    perfetto_take_ingress(&d, key, INDEX_skb_consume_udp);
+    printf("%u ", d.ingress_age_ns);
+}
+for (int i=0;i<7;i++) {
+    stored.ingress_ts=0; stored.released=(i==0); skb.head=i==1 ? 45 : 44;
+    config.ready=i!=2; d.key_generation=i==3 ? 8 : 7;
+    d.pkt.ts=i==4 ? 99 : i==5 ? 1000000101ULL : 200;
+    d.io_role=i==6 ? 0 : 3;
+    anettrace_ingress(&key);
+    perfetto_take_ingress(&d, key, INDEX_skb_consume_udp);
+    printf("%u ", d.ingress_age_ns);
+}
+''')
+        self.assertEqual(result, ["100", "3"] + ["0"] * 12)
+
     def test_syscall_boundaries_retire_missing_protocol_returns(self):
         source = (ROOT / "src/progs/core.c").read_text()
         helpers = r'''

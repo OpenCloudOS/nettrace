@@ -47,6 +47,7 @@ typedef struct {
 	bool connect_diagnostics;
 	bool wakeup_chain;
 	bool rx_context;
+	bool rx_ingress;
 	u32  connect_syscall_nr;
 	u32  getsockopt_syscall_nr;
 	u32  network_syscall_nr[NETWORK_SYS_COUNT];
@@ -142,6 +143,8 @@ typedef struct {
 	u32 io_bytes;
 	u8 io_role; /* 1 TX context, 2 RX copy attempt, 3 RX release, 4 stored TX context */
 	u8 io_multiple; /* More than one submission call was observed for this skb. */
+	u16 ingress_cpu;
+	u32 ingress_age_ns; /* Nonzero only on a read missing its transport event. */
 	int		__event_filed[0];
 } detail_event_t;
 

@@ -713,6 +713,8 @@ static void trace_prepare_pesudo(trace_args_t *args, bpf_args_t *bpf_args)
 					    PERFETTO_MODE_COMPACT);
 		bpf_args->perfetto_skip_icmp =
 			!args->trace_detail && !icmp_requested;
+		bpf_args->rx_ingress = args->tcpdump && !args->traces &&
+			!args->trace_detail && !args->connect_diagnostics;
 		if (!args->traces)
 			args->traces = args->connect_diagnostics ?
 				connect_diagnostic_traces :

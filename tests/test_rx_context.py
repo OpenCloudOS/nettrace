@@ -113,23 +113,23 @@ static bool trace_using_sk(trace_t *t) { return t->socket; }
 static void perfetto_export_event_now(const void *data,int cpu,u32 size) {
     (void)cpu; assert(size==sizeof(detail_event_t)); received[emitted++]=*(const detail_event_t *)data;
 }
-''' + function(source, "perfetto_export_event")
+''' + function(source, "perfetto_export_ordered")
         result = FlowIdentityTests.run_source(self, helper, r'''
 export_file=stdout;
 trace_ctx.bpf_args.rx_context=true; trace_ctx.bpf_args.uid_enabled=true; trace_ctx.bpf_args.uid=1000;
 detail_event_t d={.meta=FUNC_TYPE_FUNC,.key=1,.key_generation=2,
     .owner_pending=1,.direction=PACKET_DIRECTION_RX,.tid=88}; d.pkt.ts=100;
-perfetto_export_event(&d,4,sizeof(d)); assert(!emitted);
+perfetto_export_ordered(&d,4,sizeof(d)); assert(!emitted);
 d.owner_pending=0; d.owner_evidence=1; d.owner_valid=1;
 d.owner_socket_key=99; d.owner_socket_generation=1; d.owner_uid=2000; d.pkt.ts=110;
-perfetto_export_event(&d,4,sizeof(d)); assert(!emitted);
+perfetto_export_ordered(&d,4,sizeof(d)); assert(!emitted);
 d.owner_uid=1000;
-perfetto_export_event(&d,4,sizeof(d)); assert(emitted==2);
+perfetto_export_ordered(&d,4,sizeof(d)); assert(emitted==2);
 assert(received[0].pkt.ts==100 && received[0].tid==88 && received[0].owner_evidence==2);
 assert(received[1].pkt.ts==110 && received[1].owner_evidence==1);
 /* A cached socket creator does not establish the actual receiving TID. */
 trace_ctx.bpf_args.pid=99; d.owner_tid=99;
-perfetto_export_event(&d,4,sizeof(d)); assert(emitted==2);
+perfetto_export_ordered(&d,4,sizeof(d)); assert(emitted==2);
 printf("ok");
 rx_context_finish(&rx_context);
 ''')

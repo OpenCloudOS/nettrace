@@ -86,7 +86,7 @@ static const char *trace_event_name(const trace_t *trace, const void *event) { r
             "native_write_packet", "native_sequence_packet", "native_emit_interned_data",
             "native_find_track", "native_add_track",
             "native_descriptor", "native_process_track", "native_thread_track",
-            "native_thread_net_track", "native_socket_track",
+            "native_thread_net_track", "native_socket_track", "native_global_track",
             "native_clock_snapshot",
             "ipv6_is_v4_mapped", "packet_addresses", "format_tcp_flags", "format_endpoint",
             "format_drop_reason", "native_event_start", "native_event_flow",
@@ -98,7 +98,7 @@ static const char *trace_event_name(const trace_t *trace, const void *event) { r
             "native_packet_overview_flush_one",
             "native_packet_overview_flush", "native_packet_overview_slot_pending",
             "native_packet_overview_observe", "native_packet_overview_queue",
-            "native_packet_overview_reset", "native_export_packet_event", "flow_set_owner")
+            "native_packet_overview_reset", "native_export_ingress", "native_export_packet_event", "flow_set_owner")
         helpers = "".join(function(source, name) for name in names)
         body = r'''
 static detail_event_t sample(u64 key, u64 ts, u8 direction, u64 socket) {

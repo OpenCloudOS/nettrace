@@ -18,6 +18,7 @@
 #include "analysis.h"
 #include "dropreason.h"
 #include "perfetto_export.h"
+#include "perfetto_order.h"
 #include "perfetto_trim.h"
 #include "tcpdump.h"
 #include "rx_context.h"
@@ -44,6 +45,10 @@ static char native_file_buffer[256 * 1024];
 static pthread_mutex_t export_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t rx_context_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rx_context rx_context;
+/* Owned by the exporter worker (or the synchronous JSONL poller). Close
+ * runs after the worker has joined and flushes the remaining samples. */
+static struct perfetto_order sample_order;
+static void perfetto_export_ordered(const void *data, int cpu, u32 size);
 static void perfetto_export_event_now(const void *data, int cpu, u32 size);
 static u64 export_salt;
 static u64 exported_events;
@@ -2655,6 +2660,31 @@ static bool trace_is_rx_copy(const trace_t *trace)
 			 !strcmp(trace->name, "skb_consume_udp"));
 }
 
+/* The raw hook observed a CPU and a timestamp, not the reader's context.
+ * Use a neutral track and correlate by the same packet instance only. */
+static void native_export_ingress(const detail_event_t *detail, u64 id, const char *flow,
+				  const char *src, const char *dst)
+{
+	const packet_t *pkt = &detail->pkt;
+	struct native_track *global = native_global_track();
+	struct proto_buffer event = {};
+	char name[96];
+
+	if (!global)
+		return;
+	snprintf(name, sizeof(name), "RX %s (%uB) [netif_receive_skb]", flow, pkt->pkt_len);
+	native_event_start(&event, 3, global->uuid, name, "anettrace.packet");
+	native_annotation_id(&event, "pkt", id);
+	native_annotation_string(&event, "dir", direction_name(PACKET_DIRECTION_RX));
+	native_annotation_string(&event, "stage", "netif_receive_skb");
+	native_annotation_uint(&event, "cpu", detail->ingress_cpu);
+	native_annotation_string(&event, "src", src);
+	native_annotation_string(&event, "dst", dst);
+	native_annotation_uint(&event, "len", pkt->pkt_len);
+	native_event_write(pkt->ts - detail->ingress_age_ns, &event);
+	proto_free(&event);
+}
+
 static void native_export_packet_event(const detail_event_t *detail,
 					trace_t *trace, int cpu, u32 size)
 {
@@ -2678,9 +2708,6 @@ static void native_export_packet_event(const detail_event_t *detail,
 
 	if (trace_ctx.args.socket_overview)
 		native_packet_overview_observe(detail);
-	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
-	if (!thread)
-		return;
 	packet_addresses(pkt, source, sizeof(source), dest, sizeof(dest));
 	format_packet_flow_label(flow_id, pkt, flow_tag, sizeof(flow_tag));
 	packet_submission_ids(detail, &io_id, &call_id, &socket_id);
@@ -2691,6 +2718,11 @@ static void native_export_packet_event(const detail_event_t *detail,
 		format_endpoint(source, ntohs(pkt->l4.min.sport), src, sizeof(src));
 		format_endpoint(dest, ntohs(pkt->l4.min.dport), dst, sizeof(dst));
 	}
+	if (rx_copy && detail->ingress_age_ns && !detailed)
+		native_export_ingress(detail, id, flow_tag, src, dst);
+	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
+	if (!thread)
+		return;
 	flags_str[0] = '\0';
 	if (pkt->proto_l4 == IPPROTO_TCP)
 		format_tcp_flags(pkt->l4.tcp.flags, flags_str, sizeof(flags_str));
@@ -3905,11 +3937,16 @@ static void handle_network_syscall(const network_syscall_event_t *call)
 
 void perfetto_export_event(const void *data, int cpu, u32 size)
 {
+	if ((!export_file && !native_file) || !data)
+		return;
+	perfetto_order_push(&sample_order, data, cpu, size, perfetto_export_ordered);
+}
+
+static void perfetto_export_ordered(const void *data, int cpu, u32 size)
+{
 	const detail_event_t *detail = data;
 	trace_t *trace;
 
-	if ((!export_file && !native_file) || !data)
-		return;
 	if (size >= sizeof(*detail) && detail->meta == FUNC_TYPE_FUNC &&
 	    (detail->owner_pending || detail->owner_evidence == 1)) {
 		trace = get_trace(detail->func);
@@ -4188,7 +4225,7 @@ void perfetto_export_mark_capture_end(void)
 void perfetto_export_tick(void)
 {
 	struct timespec monotonic;
-	u64 now = 0;
+	u64 now = 0, through;
 	size_t i;
 
 	if (!export_file && !native_file)
@@ -4199,20 +4236,24 @@ void perfetto_export_tick(void)
 	if (capture_end_ns && now > capture_end_ns)
 		now = capture_end_ns;
 	pthread_mutex_unlock(&export_lock);
+	/* A queued packet may still confirm an owner or refresh an idle flow. */
+	through = now > PERFETTO_ORDER_NS ? now - PERFETTO_ORDER_NS : 0;
+	if (through)
+		perfetto_order_drain(&sample_order, through, perfetto_export_ordered);
 	pthread_mutex_lock(&rx_context_lock);
-	if (now)
-		rx_context_expire(&rx_context, now);
+	if (through)
+		rx_context_expire(&rx_context, through);
 	pthread_mutex_unlock(&rx_context_lock);
 	pthread_mutex_lock(&export_lock);
 	if (export_file || native_file)
 		write_clock_snapshot_if_due();
 	if (now) {
 		sample_cpu_frequency(now);
-		native_packet_overview_flush(now, false);
+		native_packet_overview_flush(through, false);
 		for (i = 0; i < flow_count; i++)
 			if (flows[i].active &&
 			    flows[i].protocol == IPPROTO_UDP &&
-			    now >= flows[i].last_ts + UDP_FLOW_IDLE_NS)
+			    through >= flows[i].last_ts + UDP_FLOW_IDLE_NS)
 				flow_finish(&flows[i],
 					    flows[i].last_ts + UDP_FLOW_IDLE_NS,
 					    "idle_timeout", true);
@@ -4229,6 +4270,7 @@ void perfetto_export_close(u64 event_count)
 		return;
 	if (!end_ts && !clock_gettime(CLOCK_MONOTONIC, &monotonic))
 		end_ts = timespec_to_ns(&monotonic);
+	perfetto_order_drain(&sample_order, UINT64_MAX, perfetto_export_ordered);
 	pthread_mutex_lock(&rx_context_lock);
 	rx_context_finish(&rx_context);
 	pthread_mutex_unlock(&rx_context_lock);

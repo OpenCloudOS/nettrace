@@ -53,7 +53,7 @@ typedef struct { char name[64]; unsigned index, status, monitor; bool def; } tra
 typedef struct { int unused; } trace_group_t;
 typedef struct {
     bool perfetto, perfetto_skip_icmp, detail, latency_summary, drop_reason, network_socket_filter,
-         has_filter, uid_enabled, match_mode, latency_free;
+         has_filter, uid_enabled, match_mode, latency_free, rx_ingress;
     unsigned char perfetto_mode;
     unsigned rate_limit, __rate_limit, netns, pid, uid, latency_min, first_rtt,
              last_rtt, trace_mode, max_event;
@@ -127,6 +127,18 @@ static int trace_check_force(void) { return 0; }
     def test_default_compact_preset_is_optional(self):
         self.assertEqual(self.selected('', ['ip_output', 'tcp_sendmsg', 'consume_skb']),
                          ['0', '0', '0', '0'])
+
+    def test_ingress_backup_only_with_tcpdump_and_standard_compact_or_tags(self):
+        code, initialization = self.capture_helpers()
+        self.assertEqual(self.run_source(code, initialization + r'''
+for (int i=0; i<6; i++) {
+    trace_args_t args = {.capture_trace=true, .tcpdump=i!=0, .trace_tags=i==2,
+        .trace_detail=i==3, .connect_diagnostics=i==4, .traces=i==5 ? "tcp_sendmsg" : NULL};
+    bpf_args_t bpf = {};
+    trace_prepare_pesudo(&args, &bpf);
+    printf("%u ", bpf.rx_ingress);
+}
+'''), ['0', '1', '1', '0', '0', '0'])
 
     def test_default_connect_preset_is_not_a_named_user_request(self):
         self.assertEqual(self.selected('trace_ctx.args.connect_diagnostics=true;',
