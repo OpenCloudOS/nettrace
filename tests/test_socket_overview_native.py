@@ -143,6 +143,14 @@ int main(int argc,char **argv) {
         struct native_track *t=native_thread_track(42,43,"app");
         native_event_start(&marker,3,t->uuid,"later marker","test");
         native_event_write(base+100000000,&marker); proto_free(&marker);
+    } else if (!strcmp(argv[2],"threads")) {
+        detail_event_t p=sample(1,base,PACKET_DIRECTION_TX,90);
+        strcpy(p.task,"OkHttp Worker-1");
+        emit(p,"first");
+        p.tid++; p.pkt.ts++;
+        emit(p,"same_name");
+        p.tid++; p.pkt.ts++; p.task[0]='\0';
+        emit(p,"unnamed");
     } else if (!strcmp(argv[2],"flow")) {
         test_flow=(struct flow_state){.id=1,.socket_id=socket_instance_id(90,1),
             .owner_tgid=777,.local_port=9000};
@@ -329,11 +337,21 @@ int main(int argc,char **argv) {
             descriptors = [p.track_descriptor.name for p in trace.packet if p.HasField("track_descriptor")]
             self.assertNotIn("RX packets", descriptors)
             self.assertNotIn("TX packets", descriptors)
-            self.assertIn("Network", descriptors)
+            self.assertIn("softirq-network", descriptors)
             with TraceProcessor(trace=str(path)) as processor:
                 self.assertEqual(list(processor.query("SELECT COUNT(*) n FROM flow"))[0].n, 0)
                 errors = list(processor.query("SELECT name,value FROM stats WHERE severity='error' AND value>0"))
                 self.assertFalse(errors, errors)
+
+    def test_network_tracks_follow_the_executing_threads(self):
+        _, trace, events, _ = self.run_case("threads")
+        descriptors = {p.track_descriptor.uuid: p.track_descriptor for p in trace.packet
+                       if p.HasField("track_descriptor")}
+        tracks = [descriptors[e.track_uuid] for _, e in events
+                  if self.cats(e) == ["anettrace.packet"]]
+        self.assertEqual([t.name for t in tracks],
+                         ["OkHttp Worker-1-network", "OkHttp Worker-1-network", "tid 780-network"])
+        self.assertEqual([descriptors[t.parent_uuid].thread.tid for t in tracks], [778, 779, 780])
 
     def test_flow_endpoint_guard_and_owner_name(self):
         _, trace, events, counts = self.run_case("flow")

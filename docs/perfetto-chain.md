@@ -81,7 +81,7 @@ socket 归属时可能漏掉事件；必要时短时间移除 UID/PID 过滤并�
    同一连接的其他包不会仅因 `flow_id` 相同而被串成一条包级因果线。
 4. 在 `packet submitted by call`、`packet copy to application` 或
    `packet released by receive` 中取得 `io_id` 和 `call_id`，继续定位协议层
-   send/recv 和线程下的 `Network syscalls`。`socket I/O · tcp-N` 连接 socket
+   send/recv 和线程下的 `<线程名>-network` 子轨道。`socket I/O · tcp-N` 连接 socket
    与本次 I/O，`recvfrom returned · tcp-N` 等独立返回节点标记调用完成。
 5. 检查调用的 `result`、`bytes`、`error`、`incomplete`。一个调用可能涉及多个包，
    一个 TCP 包也可能承载多个写调用的数据，不应按一包一次调用理解。

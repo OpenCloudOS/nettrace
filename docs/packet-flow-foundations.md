@@ -46,7 +46,7 @@ UID 过滤不能将共享 UID 的应用彼此分离。找不到包或解析结�
 `sched_switch` 和网络 syscall 入口/出口可用；缺少必需探针会明确报错。
 不需要额外开启 `--trace-detail`。
 
-打开 `.pftrace`，在目标线程的 `Network syscalls` 轨道选中 send/recv/read/write
+打开 `.pftrace`，在目标线程的 `<线程名>-network` 子轨道选中 send/recv/read/write
 等调用，查看以下参数：
 
 | 参数 | 含义 |

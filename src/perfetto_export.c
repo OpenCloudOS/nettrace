@@ -703,6 +703,7 @@ static struct native_track *native_thread_net_track(u32 tgid, u32 tid,
 	struct native_track *track = native_find_track(uuid);
 	struct native_track *thread;
 	u64 parent_uuid;
+	char name[32];
 
 	if (track)
 		return track;
@@ -710,10 +711,14 @@ static struct native_track *native_thread_net_track(u32 tgid, u32 tid,
 	if (!thread)
 		return NULL;
 	parent_uuid = thread->uuid;
+	if (task && task[0])
+		snprintf(name, sizeof(name), "%s-network", task);
+	else
+		snprintf(name, sizeof(name), "tid %u-network", tid);
 	track = native_add_track(uuid, ((u64)tgid << 32) | tid,
 				 NATIVE_TRACK_SYSCALL);
 	if (track)
-		native_descriptor(uuid, "Network", parent_uuid,
+		native_descriptor(uuid, name, parent_uuid,
 				  NATIVE_TRACK_SYSCALL, tgid, tid);
 	return track;
 }
@@ -3774,11 +3779,14 @@ static void export_network_syscall(const network_syscall_event_t *call,
 			 is_tx[call->kind] ? "TX" : "RX",
 			 names[call->kind], call->fd, outcome);
 	if (export_file) {
+		char task[sizeof(call->task) * 2];
+
+		json_escape(call->task, task, sizeof(task));
 		fprintf(export_file,
 			"{\"schema\":\"%s\",\"type\":\"network_syscall\","
 			"\"ts_ns\":%llu,\"start_ts_ns\":%llu,\"duration_ns\":%llu,"
 			"\"syscall\":\"%s\",\"call_id\":\"%016llx\","
-			"\"tid\":%u,\"tgid\":%u,\"uid\":%u,\"fd\":%d,"
+			"\"tid\":%u,\"tgid\":%u,\"task\":\"%s\",\"uid\":%u,\"fd\":%d,"
 			"\"flags\":%u,\"requested_bytes\":%llu,\"requested_valid\":%s,"
 			"\"abi\":%u,\"result_unit\":\"%s\",\"requested_messages\":%u,"
 			"\"result\":%lld,\"bytes\":%llu,\"error\":%llu,"
@@ -3786,7 +3794,7 @@ static void export_network_syscall(const network_syscall_event_t *call,
 			"\"flow_id\":\"%016llx\",\"flow_tag\":\"%s\"",
 			PERFETTO_SCHEMA, call->ts, call->start_ts,
 			call->ts - call->start_ts, names[call->kind], call_id,
-			call->tid, call->tgid, call->uid, call->fd, call->flags,
+			call->tid, call->tgid, task, call->uid, call->fd, call->flags,
 			call->requested_bytes, call->requested_valid ? "true" : "false",
 			call->abi, batch ? "messages" : "bytes", call->requested_messages,
 			call->result, bytes, error, incomplete ? "true" : "false",

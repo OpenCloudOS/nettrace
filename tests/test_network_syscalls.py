@@ -108,7 +108,7 @@ static void proto_free(struct proto_buffer *e) {}
 int main(void) {
     export_file=stdout; native_file=stdout;
     network_syscall_event_t call={.kind=0,.start_ts=100,.ts=100,
-        .tid=7,.tgid=6,.fd=9,.requested_bytes=10,.requested_valid=1};
+        .tid=7,.tgid=6,.task="net\"io\\1",.fd=9,.requested_bytes=10,.requested_valid=1};
     handle_network_syscall(&call);
     pending_syscalls[0].flow_id=123;
     call.finished=1; call.ts=120; call.socket_key=98; call.socket_generation=1; call.result=5;
@@ -167,6 +167,7 @@ int main(void) {
             run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
         records = [json.loads(line) for line in run.stdout.splitlines()]
         self.assertEqual(len(records), 14)
+        self.assertTrue(all(record["task"] == 'net"io\\1' for record in records))
         self.assertEqual(records[0]["bytes"], 5)  # partial write, not requested size
         self.assertEqual(records[0]["flow_tag"], "tcp-1")
         self.assertEqual(records[0]["duration_ns"], 20)

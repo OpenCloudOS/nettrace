@@ -547,7 +547,7 @@ class PerfettoConverterTest(unittest.TestCase):
         start = int(clock["monotonic_ns"]) + 100000
         calls = [dict(schema=MODULE.SCHEMA, type="network_syscall",
                       start_ts_ns=start, ts_ns=start + 2000,
-                      syscall="recvfrom", tid=70, tgid=60, uid=10000,
+                      syscall="recvfrom", tid=70, tgid=60, uid=10000, task="OkHttp Worker",
                       fd=9, flags=0, result=-11, error=11, bytes=0,
                       requested_bytes=4096, requested_valid=True,
                       call_id="abc", socket_id="def", flow_id="123",
@@ -566,15 +566,36 @@ class PerfettoConverterTest(unittest.TestCase):
         descriptors = {p.track_descriptor.uuid: p.track_descriptor for p in trace.packet
                        if p.HasField("track_descriptor")}
         track = descriptors[begins[0].track_event.track_uuid]
-        self.assertEqual(track.name, "Network")
+        self.assertEqual(track.name, "OkHttp Worker-network")
         self.assertEqual(descriptors[track.parent_uuid].thread.tid, 70)
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "syscall.pftrace"
             path.write_bytes(trace.SerializeToString())
             with TraceProcessor(trace=str(path)) as processor:
                 slices = list(processor.query(
-                    "SELECT dur FROM slice WHERE category = 'anettrace.syscall'"))
-                self.assertEqual([row.dur for row in slices], [2000])
+                    "SELECT s.dur, t.name FROM slice s JOIN track t ON t.id = s.track_id "
+                    "WHERE s.category = 'anettrace.syscall'"))
+                self.assertEqual([(row.dur, row.name) for row in slices],
+                                 [(2000, "OkHttp Worker-network")])
+
+    def test_legacy_syscall_uses_name_from_same_thread_only(self) -> None:
+        clock = self.chain_records()[0]
+        start = int(clock["monotonic_ns"]) + 100000
+        call = dict(type="network_syscall", syscall="sendto", start_ts_ns=start,
+                    ts_ns=start + 10, tid=70, tgid=60, fd=9, bytes=42)
+        packet = dict(type="packet_event", ts_ns=start + 20, packet_id="3001",
+                      direction="tx", proto_l4=17, stage="ip_output", tid=70, tgid=60,
+                      task="网络线程", owner_tid=71, owner_tgid=60)
+        records = [clock, call, dict(call, tid=71), packet, dict(packet, tid=72)]
+        for options in ({}, {"trace_tags": True}, {"trace_detail": True}):
+            with self.subTest(options=options):
+                trace = Trace.FromString(MODULE.PerfettoExporter(records, **options).serialize())
+                tracks = {p.track_descriptor.uuid: p.track_descriptor for p in trace.packet
+                          if p.HasField("track_descriptor")}
+                names = [(tracks[t.parent_uuid].thread.tid, t.name) for t in tracks.values()
+                         if t.name.endswith("-network")]
+                self.assertCountEqual(names, [(70, "网络线程-network"), (71, "tid 71-network"),
+                                              (72, "网络线程-network")])
 
     def test_packet_io_links_preserve_ids_and_searchable_evidence(self) -> None:
         clock = MODULE.read_records(ROOT / "tests/fixtures/perfetto-events.jsonl")[0]
@@ -607,7 +628,7 @@ class PerfettoConverterTest(unittest.TestCase):
         descriptors = {packet.track_descriptor.uuid: packet.track_descriptor
                        for packet in trace.packet if packet.HasField("track_descriptor")}
         net_track = descriptors[pkts[0].track_uuid]
-        self.assertEqual(net_track.name, "Network")
+        self.assertEqual(net_track.name, "tid 71-network")
         self.assertEqual(descriptors[net_track.parent_uuid].thread.tid, 71)
 
     def test_incomplete_syscall_does_not_claim_success(self) -> None:

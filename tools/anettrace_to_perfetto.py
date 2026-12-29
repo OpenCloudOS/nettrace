@@ -179,6 +179,7 @@ class PerfettoExporter:
         self.descriptors: set[int] = set()
         self.process_tracks: dict[int, int] = {}
         self.thread_tracks: dict[tuple[int, int], int] = {}
+        self.thread_names: dict[tuple[int, int], str] = {}
         self.thread_net_tracks: dict[tuple[int, int], int] = {}
         self.socket_tracks: dict[str, int] = {}
         self.socket_lifetimes: set[str] = set()
@@ -208,11 +209,16 @@ class PerfettoExporter:
         # instance: untracked packet IDs include the observation timestamp.
         self.udp_rx_anchors: dict[int, int] = {}
         self.rx_io_calls: set[tuple[int, int]] = set()
-        self.index_socket_evidence()
+        self.index_thread_and_socket_evidence()
 
-    def index_socket_evidence(self) -> None:
+    def index_thread_and_socket_evidence(self) -> None:
         owner_candidates: dict[int, list[tuple[int, int, str]]] = {}
         for record in self.records:
+            # Older syscall records omit task. Use only the executing thread's
+            # own name, never the socket owner's or a waker's name.
+            if record.get("task") and record.get("tgid") and record.get("tid"):
+                key = (int(record["tgid"]), int(record["tid"]))
+                self.thread_names.setdefault(key, str(record["task"]))
             socket = nonzero_id(record.get("socket_id")) or nonzero_id(record.get("owner_socket_id"))
             flow = nonzero_id(record.get("flow_id"))
             packet = nonzero_id(record.get("packet_id"))
@@ -344,18 +350,20 @@ class PerfettoExporter:
     def thread_track(self, record: dict[str, Any]) -> int:
         tgid = int(record.get("tgid", 0))
         tid = int(record.get("tid", 0))
-        task = str(record.get("task", ""))
         key = (tgid, tid)
         uuid = self.thread_tracks.get(key)
         if uuid is not None:
             return uuid
+        task = str(record.get("task") or "")
+        name = task or self.thread_names.get(key) or f"tid {tid}"
         process_uuid = self.process_track(tgid, task)
         uuid = stable_uuid("thread", tgid, tid)
-        descriptor = self.descriptor(uuid, task or f"tid {tid}", process_uuid)
+        descriptor = self.descriptor(uuid, name, process_uuid)
         assert descriptor is not None
         descriptor.thread.pid = tgid
         descriptor.thread.tid = tid
-        descriptor.thread.thread_name = task or f"tid {tid}"
+        descriptor.thread.thread_name = name
+        self.thread_names[key] = name
         self.thread_tracks[key] = uuid
         return uuid
 
@@ -368,7 +376,7 @@ class PerfettoExporter:
             return uuid
         parent_uuid = self.thread_track(record)
         uuid = stable_uuid("net-thread", tgid, tid)
-        self.descriptor(uuid, "Network", parent_uuid)
+        self.descriptor(uuid, f"{self.thread_names[key]}-network", parent_uuid)
         self.thread_net_tracks[key] = uuid
         return uuid
 
