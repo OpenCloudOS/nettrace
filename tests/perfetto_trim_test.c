@@ -132,6 +132,50 @@ cleanup:
 	return result;
 }
 
+static int run_window_test(void)
+{
+	static const unsigned char header[] = {0x0a, 0x02, 0x32, 0};
+	static const unsigned char expected[] = {
+		0x0a, 0x02, 0x32, 0, 0x0a, 0x02, 0x40, 9,
+		0x0a, 0x02, 0x40, 10, 0x0a, 0x02, 0x40, 11,
+		0x0a, 0x02, 0x40, 12,
+	};
+	unsigned char actual[sizeof(expected) + 1];
+	struct perfetto_window window = {};
+	char path[] = "/tmp/anettrace-perfetto-window.XXXXXX";
+	int fd = mkstemp(path);
+	unsigned int i, j;
+	int result = 1;
+
+	if (fd < 0 || perfetto_window_open(&window, path, 3))
+		goto cleanup;
+	if (perfetto_window_feed(&window, fd, 1, header, sizeof(header)))
+		goto cleanup;
+	for (i = 1; i <= 12; i++) {
+		unsigned char packet[] = {0x0a, 0x02, 0x40, i};
+
+		for (j = 0; j < sizeof(packet); j++)
+			if (perfetto_window_feed(&window, fd, i, packet + j, 1))
+				goto cleanup;
+	}
+	if (perfetto_window_save(&window, fd, 9, 9) ||
+	    lseek(fd, 0, SEEK_SET) < 0 ||
+	    read(fd, actual, sizeof(actual)) != (ssize_t)sizeof(expected) ||
+	    memcmp(actual, expected, sizeof(expected)))
+		goto cleanup;
+	if (perfetto_window_feed(&window, fd, 12, "\x0a\x80", 2) ||
+	    perfetto_window_save(&window, fd, 9, 9) != -EBADMSG)
+		goto cleanup;
+	result = 0;
+cleanup:
+	perfetto_window_close(&window);
+	if (fd >= 0) {
+		close(fd);
+		unlink(path);
+	}
+	return result;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3) {
@@ -144,6 +188,10 @@ int main(int argc, char **argv)
 	}
 	if (run_trim_test()) {
 		fprintf(stderr, "Perfetto time-window trim test failed\n");
+		return 1;
+	}
+	if (run_window_test()) {
+		fprintf(stderr, "streamed Perfetto window test failed\n");
 		return 1;
 	}
 	if (run_compact_sched_rejection_test()) {

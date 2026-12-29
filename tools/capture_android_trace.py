@@ -48,6 +48,7 @@ PERFETTO_TRACE_ROOT = "/data/misc/perfetto-traces"
 OPLUS_SCHED_ASSIST_DEBUG_PATH = "/proc/oplus_scheduler/sched_assist/debug_enabled"
 ANETTRACE_READY_MARKER = "begin trace..."
 ANETTRACE_STARTUP_TIMEOUT_S = 30.0
+PERFETTO_STREAMING = "write_into_file: true\nfile_write_period_ms: 1000\n"
 
 UI_ATRACE_CATEGORIES = (
     "aidl",
@@ -143,7 +144,7 @@ def _field_lines(name: str, values: Iterable[str], indent: int) -> str:
 
 
 def bound_perfetto_config(source: str, duration_s: int) -> str:
-    """Replace only top-level duration fields in a custom textproto config."""
+    """Bound the duration and default to streaming unless file settings were provided."""
     if not source.strip() or len(source.encode("utf-8")) > 4 * 1024 * 1024:
         raise CaptureError("custom Perfetto config must contain between 1 byte and 4 MiB")
     tokens = [match for match in re.finditer(
@@ -153,6 +154,7 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
     depth = 0
     cursor = 0
     parts: list[str] = []
+    streaming = PERFETTO_STREAMING
     index = 0
     while index < len(tokens):
         token = tokens[index][0]
@@ -160,6 +162,10 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
             depth += 1
         elif token in ("}", ">", "]"):
             depth -= 1
+        elif depth == 0 and token in {"write_into_file", "output_path"}:
+            streaming = ""
+        elif depth == 0 and token == "file_write_period_ms" and streaming:
+            streaming = "write_into_file: true\n"
         elif depth == 0 and token == "duration_ms":
             if (index + 2 >= len(tokens) or tokens[index + 1][0] != ":" or
                 not re.fullmatch(r"[+-]?(?:0[xX][\da-fA-F]+|\d+)", tokens[index + 2][0])):
@@ -172,7 +178,7 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
                 cursor = tokens[index].end()
         index += 1
     parts.append(source[cursor:])
-    return "".join(parts).rstrip() + f"\nduration_ms: {duration_s * 1000}\n"
+    return "".join(parts).rstrip() + f"\n{streaming}duration_ms: {duration_s * 1000}\n"
 
 
 def render_perfetto_config(profile: str, duration_s: int) -> str:
@@ -180,6 +186,7 @@ def render_perfetto_config(profile: str, duration_s: int) -> str:
     if profile not in {"oplus", "ui", "sched", "light", "full", "long"}:
         raise ValueError(f"profile has no Perfetto config: {profile}")
 
+    recording = f"duration_ms: {duration_s * 1000}\n{PERFETTO_STREAMING}flush_period_ms: 30000\n"
     if profile in {"oplus", "ui"}:
         # Match C oplus_perfetto_config / ui_perfetto_config buffer sizing.
         main_buffer_kb = 98304 if profile == "oplus" else 65536
@@ -224,9 +231,7 @@ data_sources: {{
     target_buffer: 2
   }}
 }}
-duration_ms: {duration_s * 1000}
-flush_period_ms: 30000
-incremental_state_config {{ clear_period_ms: 5000 }}
+{recording}incremental_state_config {{ clear_period_ms: 5000 }}
 """
 
     if profile == "sched":
@@ -254,8 +259,7 @@ data_sources: {{
     }}
   }}
 }}
-duration_ms: {duration_s * 1000}
-"""
+{recording}"""
 
     buffer_kb = 512000 if profile == "light" else 200600 if profile == "full" else 153600
     categories = ATRACE_CATEGORIES
@@ -304,10 +308,6 @@ data_sources: {
 }
 """
 
-    streaming = ""
-    if profile == "long":
-        streaming = "write_into_file: true\nfile_write_period_ms: 2500\n"
-
     return f"""buffers: {{
   size_kb: {buffer_kb}
   fill_policy: RING_BUFFER
@@ -338,9 +338,7 @@ data_sources: {{
     }}
   }}
 }}
-{extra_sources}duration_ms: {duration_s * 1000}
-{streaming}flush_period_ms: 30000
-incremental_state_config {{ clear_period_ms: 5000 }}
+{extra_sources}{recording}incremental_state_config {{ clear_period_ms: 5000 }}
 """
 
 
@@ -447,10 +445,11 @@ def start_remote(
 
 
 def remote_alive(adb: Adb, process: RemoteProcess) -> bool:
+    # Give grep an explicit file. A failed /proc redirection in an Android
+    # shell pipeline can leave grep waiting for adb stdin during shutdown.
     script = (
         f"test -r /proc/{process.pid}/cmdline && "
-        f"tr '\\000' ' ' < /proc/{process.pid}/cmdline | "
-        f"grep -Fq -- {shlex.quote(process.identity)}"
+        f"grep -Fq -- {shlex.quote(process.identity)} /proc/{process.pid}/cmdline"
     )
     return adb.shell(script, check=False).returncode == 0
 
@@ -669,6 +668,7 @@ def validate_event_stream(path: Path) -> dict[str, Any]:
         "event_count": trace_end.get("event_count"),
         "exported_events": trace_end.get("exported_events"),
         "lost_events": trace_end.get("lost_events"),
+        "queue_lost_events": trace_end.get("queue_lost_events", 0),
     }
 
 
@@ -979,9 +979,10 @@ def enable_oplus_sched_assist(adb: Any, warnings: list[str]) -> str | None:
         warnings.append(warning)
         print(f"warning: {warning}", file=sys.stderr)
         return None
-    if not original:
+    original = original.removeprefix("debug_enabled=")
+    if not re.fullmatch(r"[0-9]+", original):
         warning = (
-            f"empty value from {OPLUS_SCHED_ASSIST_DEBUG_PATH}; "
+            f"unexpected value from {OPLUS_SCHED_ASSIST_DEBUG_PATH}; "
             "capturing without sched_assist UX state"
         )
         warnings.append(warning)
@@ -1049,7 +1050,9 @@ def capture(args: argparse.Namespace) -> Path:
     remote_system_trace = f"{PERFETTO_TRACE_ROOT}/anettrace-capture-{session_id}.pftrace"
     remote_config = f"{PERFETTO_CONFIG_ROOT}/anettrace-capture-{session_id}.pbtxt"
     remote_perf_data = f"{remote_dir}/perf.data"
-    remote_perfetto_ready = f"{remote_dir}/perfetto-ready"
+    # Some Android policies also restrict writes through --notify-fd.
+    # Place the status byte beside the trace, where Perfetto can write it.
+    remote_perfetto_ready = f"{remote_system_trace}.ready"
     manifest_path = output_dir / "session-manifest.json"
     started_at = utc_now()
     started_monotonic = time.monotonic()
@@ -1422,6 +1425,8 @@ def capture(args: argparse.Namespace) -> Path:
         events_path = output_dir / "anettrace-events.jsonl"
         event_summary = validate_event_stream(events_path)
         manifest["anettrace"] = event_summary
+        if event_summary["lost_events"] or event_summary["queue_lost_events"]:
+            raise CaptureError("Anettrace reported lost events, see the session manifest")
 
         anettrace_trace = output_dir / "anettrace.pftrace"
         if not args.skip_convert:
@@ -1435,6 +1440,9 @@ def capture(args: argparse.Namespace) -> Path:
                     args.trace_processor,
                 )
                 commands["merge"] = merge_command
+                for warning in merge_report.get("warnings", []):
+                    warnings.append(warning)
+                    print(f"warning: {warning}", file=sys.stderr)
                 manifest["merge"] = {
                     "method": merge_report["method"],
                     "inputs": ["system.pftrace", "anettrace.pftrace"],
@@ -1521,10 +1529,12 @@ def capture(args: argparse.Namespace) -> Path:
                 adb.shell(f"rm -rf {shlex.quote(remote_dir)}", check=False)
                 adb.shell(f"rm -f {shlex.quote(remote_config)}", check=False)
                 adb.shell(f"rm -f {shlex.quote(remote_system_trace)}", check=False)
+                adb.shell(f"rm -f {shlex.quote(remote_perfetto_ready)}", check=False)
                 cleanup_targets = {
                     "session_directory": remote_dir,
                     "perfetto_config": remote_config,
                     "perfetto_trace": remote_system_trace,
+                    "perfetto_ready": remote_perfetto_ready,
                 }
                 device_ready = adb.run("get-state", check=False)
                 if device_ready.returncode != 0 or device_ready.stdout.strip() != "device":

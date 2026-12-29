@@ -906,16 +906,20 @@ int main(int argc, char *argv[])
 		trace_capture_abort();
 		return -1;
 	}
+	if (perfetto_export_failed()) {
+		pr_err("failed to write Anettrace Perfetto events\n");
+		trace_capture_abort();
+		return -1;
+	}
 	if (trace_ctx.args.capture_trace) {
-		if (perfetto_export_failed()) {
-			pr_err("failed to encode Anettrace Perfetto packets\n");
-			trace_capture_abort();
-			return -1;
-		}
 		capture_err = trace_capture_finish();
 		if (capture_err)
 			return -1;
 	}
+	/* Finish draining and preserve the output and its loss counts, but
+	 * never signal a complete capture when the collector reported loss. */
+	if (perfetto_export_lost_events())
+		return -1;
 	return 0;
 err:
 	trace_cancel_async_symbols();

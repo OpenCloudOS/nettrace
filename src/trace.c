@@ -1695,10 +1695,11 @@ static inline void poll_handler_wrap(void *ctx, int cpu, void *data,
 		capture_queue_event(data, cpu, size);
 		return;
 	}
+	perfetto_export_event(data, cpu, size);
+	/* A stop signal ends terminal reporting, but already accepted JSONL
+	 * samples still belong to this capture and must reach the exporter. */
 	if (trace_stopped())
 		return;
-
-	perfetto_export_event(data, cpu, size);
 	/* Unknown RX metadata stays inside the bounded exporter gate. It must
 	 * not leak to terminal output while awaiting direct socket evidence. */
 	if (size >= sizeof(detail_event_t) &&
@@ -1866,7 +1867,7 @@ int trace_poll()
 		if (poll_timeout(err))
 			break;
 	}
-	if (capture_async) {
+	if (capture_async || trace_ctx.args.perfetto_events) {
 		/* Stop producers before consuming the final kernel backlog. Accepted
 		 * samples still export after SIGINT; trace_stopped must not discard them. */
 		int drain_err, disable_err = trace_disable_capture();
@@ -1878,10 +1879,13 @@ int trace_poll()
 		drain_err = perf_buffer__consume(pb);
 		if (drain_err < 0 && (err >= 0 || err == -EINTR))
 			err = drain_err;
-		trace_capture_stop();
+		if (capture_async)
+			trace_capture_stop();
 		perfetto_export_mark_capture_end();
-		capture_queue_stop();
-		capture_async = false;
+		if (capture_async) {
+			capture_queue_stop();
+			capture_async = false;
+		}
 	}
 	perf_buffer__free(pb);
 	return err < 0 && err != -EINTR ? err : 0;

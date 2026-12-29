@@ -18,7 +18,7 @@
 ### Android arm64
 
 ```sh
-version=0.9.1
+version=0.10.0
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/anettrace-${version}-android-arm64-dual"
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/SHA256SUMS"
 grep " anettrace-${version}-android-arm64-dual$" SHA256SUMS | shasum -a 256 -c -
@@ -39,6 +39,9 @@ cd /data/local/tmp
 ```sh
 adb pull /data/local/tmp/app-network.pftrace .
 ```
+
+内置系统配置每秒写盘。长时间采集请预留原始文件和合并文件的空间，留意退出状态与[丢失检查](docs/capture-buffers.md)。
+如需保留从开始到结束的全部时间线，使用定时采集。`--ring-buffer` 只保留停止前指定时长的窗口。
 
 ### Linux
 

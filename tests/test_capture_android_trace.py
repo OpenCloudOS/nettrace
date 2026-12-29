@@ -35,9 +35,22 @@ duration_ms: 90000
         self.assertNotIn("0x20", bounded)
         self.assertNotIn("90000", bounded)
         self.assertTrue(bounded.endswith("duration_ms: 66000\n"))
+        self.assertIn(MODULE.PERFETTO_STREAMING, bounded)
         for invalid in ("", "duration_ms: nope", "duration_ms: 1.5"):
             with self.subTest(invalid=invalid), self.assertRaises(MODULE.CaptureError):
                 MODULE.bound_perfetto_config(invalid, 66)
+
+    def test_custom_file_policy_ignores_comments_and_nested_fields(self) -> None:
+        source = '# write_into_file: false\ndata_sources { config { name: "file_write_period_ms" } }'
+        self.assertIn(MODULE.PERFETTO_STREAMING, MODULE.bound_perfetto_config(source, 10))
+        for policy in ("write_into_file: false", "write_into_file: true\nfile_write_period_ms: 250",
+                       'output_path: "custom"'):
+            with self.subTest(policy=policy):
+                self.assertEqual(MODULE.bound_perfetto_config(policy, 10),
+                                 policy + "\nduration_ms: 10000\n")
+        limits = "max_file_size_bytes: 1024\nfile_write_period_ms: 250"
+        self.assertEqual(MODULE.bound_perfetto_config(limits, 10),
+                         limits + "\nwrite_into_file: true\nduration_ms: 10000\n")
 
     def test_oplus_profile_extends_ui_with_ftrace_print(self) -> None:
         config = MODULE.render_perfetto_config("oplus", 15)
@@ -74,14 +87,20 @@ duration_ms: 90000
         self.assertIn('name: "android.gpu.memory"', config)
         self.assertIn('name: "linux.sys_stats"', config)
         self.assertIn('name: "android.surfaceflinger.frametimeline"', config)
-        self.assertNotIn("write_into_file: true", config)
 
-    def test_long_profile_streams_and_uses_requested_duration(self) -> None:
-        config = MODULE.render_perfetto_config("long", 123)
-        self.assertIn("size_kb: 153600", config)
-        self.assertIn("duration_ms: 123000", config)
-        self.assertIn("write_into_file: true", config)
-        self.assertIn("file_write_period_ms: 2500", config)
+    def test_all_system_profiles_stream_for_the_entire_requested_duration(self) -> None:
+        for profile in MODULE.DEFAULT_DURATIONS.keys() - {"none"}:
+            with self.subTest(profile=profile):
+                config = MODULE.render_perfetto_config(profile, 120)
+                self.assertIn("duration_ms: 120000", config)
+                self.assertEqual(config.count("write_into_file: true"), 1)
+                self.assertEqual(config.count("file_write_period_ms: 1000\n"), 1)
+                self.assertNotIn("max_file_size_bytes", config)
+                self.assertIn('ftrace_events: "sched/sched_switch"', config)
+                if profile == "long":
+                    self.assertIn("size_kb: 153600", config)
+        with self.assertRaises(ValueError):
+            MODULE.render_perfetto_config("none", 120)
 
 
 class CliContractTest(unittest.TestCase):
@@ -427,6 +446,7 @@ class SuccessfulCaptureTest(unittest.TestCase):
         self.assertEqual(adb.shell.call_count, 1)
         self.assertIn("/proc/200/cmdline", adb.shell.call_args.args[0])
         self.assertIn(process.identity, adb.shell.call_args.args[0])
+        self.assertNotIn("|", adb.shell.call_args.args[0])
 
     def test_remote_stop_escalates_only_while_identity_matches(self) -> None:
         process = MODULE.RemoteProcess(
@@ -548,6 +568,7 @@ class SuccessfulCaptureTest(unittest.TestCase):
                 if script.startswith("grep -Fq -- 'begin trace...' "):
                     return self.result()
                 if "od -An -tu1 -N1" in script:
+                    assert MODULE.PERFETTO_TRACE_ROOT + "/" in script and ".pftrace.ready" in script
                     MODULE.time.sleep(self.readiness_delay)
                     return self.result(stdout=f"{self.ready_status}\n")
                 match = MODULE.re.match(
@@ -743,7 +764,7 @@ class OplusSchedAssistTest(unittest.TestCase):
 
     def test_noop_when_node_already_enabled(self) -> None:
         adb = mock.Mock()
-        adb.shell.return_value = MODULE.subprocess.CompletedProcess([], 0, "1\n", "")
+        adb.shell.return_value = MODULE.subprocess.CompletedProcess([], 0, "debug_enabled=1\n", "")
         warnings: list[str] = []
         original = MODULE.enable_oplus_sched_assist(adb, warnings)
         self.assertIsNone(original)
@@ -754,6 +775,7 @@ class OplusSchedAssistTest(unittest.TestCase):
         cases = [
             ("missing", [MODULE.subprocess.CompletedProcess([], 0, "__MISSING__\n", "")], "not found"),
             ("noperm", [MODULE.subprocess.CompletedProcess([], 0, "__NOPERM__\n", "")], "no permission"),
+            ("unknown", [MODULE.subprocess.CompletedProcess([], 0, "debug_enabled=?\n", "")], "unexpected"),
             ("probe_err", [MODULE.subprocess.CompletedProcess([], 1, "", "err")], "failed to inspect"),
             (
                 "write_err",
@@ -870,7 +892,7 @@ class OplusSchedAssistTest(unittest.TestCase):
                  "--anettrace", str(binary), "--out", str(root / "ok")]
             )
             self.assertEqual(args.profile, "oplus")
-            FakeOplusAdb.initial_value = "0"
+            FakeOplusAdb.initial_value = "debug_enabled=0"
             FakeOplusAdb.ready_status = 0
             FakeOplusAdb.instances.clear()
             with mock.patch.object(MODULE, "Adb", FakeOplusAdb), redirect_stderr(StringIO()):

@@ -530,6 +530,268 @@ static int trim_stream_packets(int input_fd, int output_fd,
 	}
 }
 
+void perfetto_window_close(struct perfetto_window *window)
+{
+	if (window->previous)
+		fclose(window->previous);
+	if (window->current)
+		fclose(window->current);
+	if (window->pending) {
+		free(window->pending->data);
+		free(window->pending);
+	}
+	memset(window, 0, sizeof(*window));
+}
+
+/* Android has no general-purpose /tmp. Use the output filesystem and unlink
+ * immediately so cancellation or a process crash cannot leave stale segments. */
+static int open_segment(const char *path, FILE **file)
+{
+	char name[PATH_MAX];
+	int fd, err;
+
+	if (snprintf(name, sizeof(name), "%s.XXXXXX", path) >= (int)sizeof(name))
+		return -ENAMETOOLONG;
+	fd = mkstemp(name);
+	if (fd < 0)
+		return -errno;
+	if (unlink(name) || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+	    !(*file = fdopen(fd, "w+b"))) {
+		err = -errno;
+		close(fd);
+		return err;
+	}
+	return 0;
+}
+
+int perfetto_window_open(struct perfetto_window *window, const char *path,
+			 uint64_t span_ns)
+{
+	int err;
+
+	memset(window, 0, sizeof(*window));
+	window->span_ns = span_ns;
+	err = open_segment(path, &window->current);
+	if (!err)
+		err = open_segment(path, &window->previous);
+	if (err)
+		perfetto_window_close(window);
+	return err;
+}
+
+int perfetto_window_write(struct perfetto_window *window, uint64_t now_ns,
+			  const void *data, size_t size)
+{
+	if (!window->start_ns)
+		window->start_ns = now_ns;
+	if (now_ns > window->start_ns && now_ns - window->start_ns >= window->span_ns) {
+		FILE *next = window->previous;
+
+		if (fflush(window->current) || fseeko(next, 0, SEEK_SET) ||
+		    ftruncate(fileno(next), 0))
+			return -errno;
+		window->previous = window->current;
+		window->current = next;
+		window->start_ns = now_ns;
+	}
+	if (fwrite(data, 1, size, window->current) != size)
+		return errno ? -errno : -EIO;
+	return 0;
+}
+
+/* Use session-local TraceStats.BufferStats, not the service-wide discard
+ * counters, which also include earlier, unrelated traces. */
+static int check_trace_stats(const struct wire_field *stats)
+{
+	const unsigned char *cursor = stats->payload;
+
+	while (cursor < stats->end) {
+		struct wire_field buffer;
+		const unsigned char *p;
+		int err = next_field(&cursor, stats->end, &buffer);
+
+		if (err)
+			return err;
+		if (buffer.number != 1 || buffer.wire != 2)
+			continue;
+		p = buffer.payload;
+		while (p < buffer.end) {
+			struct wire_field field;
+
+			err = next_field(&p, buffer.end, &field);
+			if (err)
+				return err;
+			if (field.wire != 0 || !field.value)
+				continue;
+			switch (field.number) {
+			case 3:  /* chunks_overwritten */
+			case 6:  /* patches_failed */
+			case 9:  /* abi_violations */
+			case 13: /* bytes_overwritten */
+			case 18: /* chunks_discarded */
+			case 19: /* trace_writer_packet_loss */
+				return -ENOBUFS;
+			}
+		}
+	}
+	return 0;
+}
+
+static int check_packet(const unsigned char *cursor, const unsigned char *end)
+{
+	while (cursor < end) {
+		struct wire_field field;
+		int err = next_field(&cursor, end, &field);
+
+		if (err)
+			return err;
+		if (field.wire != 2)
+			continue;
+		if (field.number == 35) { /* TracePacket.trace_stats */
+			err = check_trace_stats(&field);
+		} else if (field.number == 1) { /* FtraceEventBundle.lost_events */
+			uint64_t lost = 0;
+			bool present;
+
+			err = message_varint(&field, 3, &lost, &present);
+			if (!err && present && lost)
+				return -ENOBUFS;
+		}
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/* Both a live pipe and a saved system trace may split a packet across reads.
+ * Keep the original bytes and buffer at most one incomplete packet. */
+static int consume_packets(struct byte_buffer *buffer, struct perfetto_window *window,
+			   int header_fd, uint64_t now_ns, const void *data, size_t size)
+{
+	const unsigned char *cursor, *end;
+	int err;
+
+	err = buffer_append(buffer, data, size);
+	if (err)
+		return err;
+	cursor = buffer->data;
+	end = cursor + buffer->size;
+	while (cursor < end) {
+		const unsigned char *payload;
+		uint64_t length;
+		size_t packet_size;
+
+		if (*cursor != 0x0a) /* Trace.packet */
+			return -EBADMSG;
+		err = decode_varint(cursor + 1, end, &length, &payload);
+		if (err) {
+			if (end - cursor > 10)
+				return err;
+			break;
+		}
+		if (length > (uint64_t)(end - payload))
+			break;
+		packet_size = (size_t)(payload - cursor) + length;
+		if (!window) {
+			err = check_packet(payload, payload + length);
+			if (err)
+				return err;
+			cursor += packet_size;
+			continue;
+		}
+		/* Keep initial clock and config packets across rotations. */
+		if (!window->start_ns) {
+			const unsigned char *p = payload;
+			const unsigned char *limit = payload + length;
+			bool header = false;
+
+			while (p < limit) {
+				struct wire_field field;
+
+				err = next_field(&p, limit, &field);
+				if (err)
+					return err;
+				if (field.number == 6 || field.number == 33 ||
+				    field.number == 36 || field.number == 45 ||
+				    field.number == 89 || field.number == 124) {
+					/* Clock, config, sync marker, system info, UUID, provenance. */
+					header = true;
+					break;
+				}
+			}
+			if (!header)
+				window->start_ns = now_ns;
+		}
+		if (window->start_ns)
+			err = perfetto_window_write(window, now_ns, cursor, packet_size);
+		else
+			err = write_exact(header_fd, cursor, packet_size);
+		if (err)
+			return err;
+		cursor += packet_size;
+	}
+	buffer->size = (size_t)(end - cursor);
+	if (buffer->size)
+		memmove(buffer->data, cursor, buffer->size);
+	return 0;
+}
+
+int perfetto_window_feed(struct perfetto_window *window, int header_fd, uint64_t now_ns,
+			 const void *data, size_t size)
+{
+	if (!window->pending) {
+		window->pending = calloc(1, sizeof(*window->pending));
+		if (!window->pending)
+			return -ENOMEM;
+	}
+	return consume_packets(window->pending, window, header_fd, now_ns, data, size);
+}
+
+int perfetto_copy_checked(int input_fd, int output_fd)
+{
+	struct byte_buffer pending = {};
+	unsigned char block[64 * 1024];
+	int err = 0;
+
+	while (!err) {
+		ssize_t bytes = read(input_fd, block, sizeof(block));
+
+		if (bytes < 0 && errno == EINTR)
+			continue;
+		if (bytes <= 0) {
+			err = bytes < 0 ? -errno : (pending.size ? -EBADMSG : 0);
+			break;
+		}
+		err = consume_packets(&pending, NULL, -1, 0, block, (size_t)bytes);
+		if (!err)
+			err = write_exact(output_fd, block, (size_t)bytes);
+	}
+	free(pending.data);
+	return err;
+}
+
+int perfetto_window_save(struct perfetto_window *window, int output_fd,
+			 uint64_t boottime_cutoff_ns, uint64_t monotonic_cutoff_ns)
+{
+	struct trim_state state = {};
+	FILE *parts[] = { window->previous, window->current };
+	int err = 0;
+	unsigned int i;
+
+	for (i = 0; i < 2 && !err; i++) {
+		if (fflush(parts[i]) || fseeko(parts[i], 0, SEEK_SET))
+			err = -errno;
+		else
+			err = trim_stream_packets(fileno(parts[i]), output_fd,
+						  boottime_cutoff_ns,
+						  monotonic_cutoff_ns, &state);
+	}
+	trim_state_free(&state);
+	if (!err && window->pending && window->pending->size)
+		err = -EBADMSG;
+	return err;
+}
+
 int perfetto_trim_stream(int input_fd, int output_fd,
 			uint64_t boottime_cutoff_ns,
 			uint64_t monotonic_cutoff_ns)

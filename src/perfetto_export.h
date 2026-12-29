@@ -17,5 +17,6 @@ void perfetto_export_mark_capture_end(void);
 void perfetto_export_close(__u64 event_count);
 bool perfetto_export_enabled(void);
 bool perfetto_export_failed(void);
+bool perfetto_export_lost_events(void);
 
 #endif

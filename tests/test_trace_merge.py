@@ -23,6 +23,20 @@ SPEC.loader.exec_module(MODULE)
 
 
 class NativeTraceValidationTest(unittest.TestCase):
+    def test_streamed_trace_is_validated_packet_by_packet(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "stream.pftrace"
+            # Two valid Trace.packet records with timestamps.
+            valid = b"\x0a\x02\x40\x01\x0a\x02\x40\x02"
+            trace.write_bytes(valid)
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError):
+                self.assertEqual(MODULE.validate_native_trace(trace), 2)
+            for tail in (b"\x0a", b"\x0a\x80", b"\x0a\x03\x40\x03", b"\x0a\x01\x40"):
+                with self.subTest(tail=tail):
+                    trace.write_bytes(valid + tail)
+                    with self.assertRaises(MODULE.MergeError):
+                        MODULE.validate_native_trace(trace)
+
     def test_converted_fixture_is_native_perfetto(self) -> None:
         converter = sys.modules["anettrace_to_perfetto"]
         records = converter.read_records(
@@ -42,6 +56,21 @@ class NativeTraceValidationTest(unittest.TestCase):
 
 
 class MergeCapabilityTest(unittest.TestCase):
+    def test_network_precedes_streaming_system_read_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            network, system, output = (root / name for name in ("net", "system", "combined"))
+            event = MODULE.TracePacket(timestamp=1)
+            event.track_event.name = "first network event"
+            marker = MODULE.TracePacket(timestamp=100)
+            marker.service_event.read_tracing_buffers_completed = True
+            for path, packet in ((network, event), (system, marker)):
+                with path.open("wb") as stream:
+                    stream.write(b"\x0a")
+                    MODULE.proto.serialize_length_prefixed(packet, stream)
+            MODULE.merge_inputs(system, network, output, None, None)
+            self.assertEqual(output.read_bytes(), network.read_bytes() + system.read_bytes())
+
     def test_old_global_help_is_not_mistaken_for_util_merge(self) -> None:
         result = MODULE.subprocess.CompletedProcess([], 0, "global help", "")
         with mock.patch.object(MODULE, "run", return_value=result):
@@ -56,6 +85,22 @@ class MergeCapabilityTest(unittest.TestCase):
 
 
 class IntegrityGateTest(unittest.TestCase):
+    def test_loss_fails_even_when_absent_network_and_sched_are_allowed(self) -> None:
+        for name in MODULE.LOSS_STATS:
+            with self.subTest(name=name), self.assertRaisesRegex(MODULE.MergeError, name):
+                MODULE.check_metrics({name: 1}, allow_empty_network=True,
+                                     allow_missing_thread_state=True)
+
+    def test_only_exact_source_counter_errors_are_eligible_for_a_warning(self) -> None:
+        metrics = {"error_stats_total": 2, "systrace_parse_failures": 2,
+                   "oplus_counters_without_value": 2}
+        self.assertEqual(MODULE.incomplete_oplus_counters(metrics), 2)
+        for key in metrics:
+            self.assertEqual(MODULE.incomplete_oplus_counters({**metrics, key: 1}), 0)
+        with self.assertRaisesRegex(MODULE.MergeError, "input/import errors"):
+            MODULE.check_metrics(metrics, allow_empty_network=True,
+                                 allow_missing_thread_state=True, verified_source_errors=1)
+
     def test_integrity_query_uses_trace_processor_query_file_interface(self) -> None:
         output = "packet_events,thread_states\n1,2\n"
         completed = MODULE.subprocess.CompletedProcess([], 0, output, "")

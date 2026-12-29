@@ -31,6 +31,28 @@ SELECT
     FROM stats
     WHERE name = 'trace_sorter_negative_timestamp_dropped'
   ) AS trace_sorter_negative_timestamp_dropped,
+  (SELECT COALESCE(SUM(value), 0) FROM stats
+   WHERE name = 'traced_buf_bytes_overwritten') AS overwritten_bytes,
+  (SELECT COALESCE(SUM(value), 0) FROM stats
+   WHERE name IN ('traced_buf_chunks_overwritten', 'traced_buf_chunks_discarded'))
+    AS lost_buffer_chunks,
+  (SELECT COALESCE(SUM(value), 0) FROM stats
+   WHERE name IN ('ftrace_cpu_overrun_delta', 'ftrace_cpu_dropped_events_delta')
+     AND value > 0) AS lost_ftrace_events,
+  (SELECT COALESCE(SUM(value), 0) FROM stats
+   WHERE severity = 'data_loss' AND value > 0) AS data_loss_total,
+  (SELECT COALESCE(SUM(value), 0) FROM stats
+   WHERE name = 'sorter_push_event_out_of_order') AS sorter_push_event_out_of_order,
+  (SELECT COALESCE(SUM(value), 0) FROM stats
+   WHERE name = 'systrace_parse_failure') AS systrace_parse_failures,
+  -- Some Oplus kernels emit a counter name without its required value.
+  -- Keep the raw print events and account for precisely these malformed rows.
+  (SELECT COUNT(*) FROM ftrace_event WHERE name = 'print'
+   AND trim(extract_arg(arg_set_id, 'buf'), char(10) || char(13) || ' ')
+       GLOB 'C|[0-9]*|oplus_adfr_display_id'
+   AND length(extract_arg(arg_set_id, 'buf')) -
+       length(replace(extract_arg(arg_set_id, 'buf'), '|', '')) = 2)
+    AS oplus_counters_without_value,
   (
     SELECT COALESCE(SUM(value), 0)
     FROM stats

@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 try:
-    from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import Trace
+    from google.protobuf import proto
+    from google.protobuf.message import DecodeError
+    from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import TracePacket
     from perfetto.trace_processor import TraceProcessor
 except ImportError as error:  # pragma: no cover - exercised by CLI users
     raise SystemExit(
@@ -36,7 +38,9 @@ ERROR_STATS = (
     "clock_sync_unrelatable_clock_domains",
     "clock_sync_failure_no_path",
     "trace_sorter_negative_timestamp_dropped",
+    "sorter_push_event_out_of_order",
 )
+LOSS_STATS = ("overwritten_bytes", "lost_buffer_chunks", "lost_ftrace_events", "data_loss_total")
 
 
 class MergeError(RuntimeError):
@@ -80,14 +84,20 @@ def run(command: Sequence[str], *, check: bool = True) -> subprocess.CompletedPr
 def validate_native_trace(path: Path) -> int:
     if not path.is_file() or path.stat().st_size == 0:
         raise MergeError(f"trace is missing or empty: {path}")
-    trace = Trace()
+    # Trace is a stream of length-delimited field 1 records. Parsing it as
+    # one protobuf exhausts memory and fails once a capture reaches 2 GiB.
+    count = 0
     try:
-        trace.ParseFromString(path.read_bytes())
-    except Exception as error:
+        with path.open("rb") as source:
+            while tag := source.read(1):
+                if tag != b"\x0a" or proto.parse_length_prefixed(TracePacket, source) is None:
+                    raise ValueError("invalid Trace.packet framing")
+                count += 1
+    except (DecodeError, ValueError, OverflowError) as error:
         raise MergeError(f"not an uncompressed native Perfetto trace: {path}") from error
-    if not trace.packet:
+    if not count:
         raise MergeError(f"Perfetto trace has no TracePacket records: {path}")
-    return len(trace.packet)
+    return count
 
 
 def summarize_events(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -108,6 +118,7 @@ def summarize_events(records: list[dict[str, Any]]) -> dict[str, Any]:
         "records": sum(counts.values()),
         "event_types": counts,
         "lost_events": int(trace_end[0].get("lost_events", 0)),
+        "queue_lost_events": int(trace_end[0].get("queue_lost_events", 0)),
     }
 
 
@@ -204,7 +215,9 @@ def merge_inputs(
         return "trace_processor_util_merge", command
     if manifest:
         raise MergeError("this Trace Processor has no util merge support for a manifest")
-    raw_concatenate((system_trace, anettrace_trace), output)
+    # Network packets must precede Perfetto's streaming flush/read markers.
+    # Otherwise the default importer can discard earlier network timestamps.
+    raw_concatenate((anettrace_trace, system_trace), output)
     return "raw_native_tracepacket_concat", []
 
 
@@ -237,12 +250,16 @@ def query_integrity(trace: Path, trace_processor: Path | None) -> dict[str, int]
 
 
 def check_metrics(
-    metrics: dict[str, int], *, allow_empty_network: bool, allow_missing_thread_state: bool
+    metrics: dict[str, int], *, allow_empty_network: bool, allow_missing_thread_state: bool,
+    verified_source_errors: int = 0,
 ) -> None:
     failures = [name for name in ERROR_STATS if metrics.get(name, 0) > 0]
     if failures:
         raise MergeError("clock/timestamp integrity failed: " + ", ".join(failures))
-    if metrics.get("error_stats_total", 0) > 0:
+    losses = [f"{name}={metrics[name]}" for name in LOSS_STATS if metrics.get(name, 0) > 0]
+    if losses:
+        raise MergeError("trace data loss: " + ", ".join(losses))
+    if metrics.get("error_stats_total", 0) != verified_source_errors:
         raise MergeError("Trace Processor reported input/import errors")
     if not allow_empty_network and metrics.get("packet_events", 0) == 0:
         raise MergeError("merged trace contains no Anettrace packet events")
@@ -251,6 +268,13 @@ def check_metrics(
             raise MergeError("system trace contains no thread_state data")
         if metrics.get("packet_events_with_thread_state", 0) == 0:
             raise MergeError("Anettrace packet events do not overlap a traced thread state")
+
+
+def incomplete_oplus_counters(metrics: dict[str, int]) -> int:
+    errors = metrics.get("error_stats_total", 0)
+    if errors == metrics.get("systrace_parse_failures") == metrics.get("oplus_counters_without_value"):
+        return errors
+    return 0
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -312,6 +336,9 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             anettrace_trace, event_summary = prepare_anettrace(
                 args.anettrace.resolve(), directory
             )
+            report["anettrace"] = event_summary
+            if event_summary and (event_summary["lost_events"] or event_summary["queue_lost_events"]):
+                raise MergeError("Anettrace reported lost events")
             temporary_path = output.with_name(f".{output.name}.tmp")
             if temporary_path.exists():
                 raise MergeError(f"temporary output already exists: {temporary_path}")
@@ -324,23 +351,27 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 manifest,
             )
             metrics = query_integrity(temporary_output, trace_processor)
+            report.update(method=method, command=command, integrity=metrics)
+            verified = incomplete_oplus_counters(metrics)
+            if verified:
+                source = query_integrity(args.system_trace.resolve(), trace_processor)
+                if verified != incomplete_oplus_counters(source):
+                    raise MergeError("unverified systrace import errors")
+                report["warnings"] = [
+                    f"{verified} raw oplus_adfr_display_id counters already lack values "
+                    "in the system trace and cannot be decoded"
+                ]
             check_metrics(
                 metrics,
                 allow_empty_network=args.allow_empty_network,
                 allow_missing_thread_state=args.allow_missing_thread_state,
+                verified_source_errors=verified,
             )
             output_record = file_record(temporary_output)
             output_record["path"] = str(output)
             temporary_output.replace(output)
             temporary_output = None
-            report.update(
-                status="success",
-                method=method,
-                command=command,
-                anettrace=event_summary,
-                integrity=metrics,
-                output=output_record,
-            )
+            report.update(status="success", output=output_record)
             return report
     except (MergeError, OSError) as error:
         report["error"] = str(error)
@@ -360,6 +391,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (MergeError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    for warning in report.get("warnings", []):
+        print(f"warning: {warning}", file=sys.stderr)
     print(f"wrote {report['output']['path']}")
     print(f"integrity: {args.report.resolve()}")
     return 0

@@ -22,6 +22,7 @@ class ProbeStatusExportTests(unittest.TestCase):
         cls.base = Path(cls.tmp.name)
         prelude = r'''
 #include <assert.h>
+#include "src/perfetto_trim.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
@@ -38,7 +39,7 @@ typedef uint8_t u8;
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define PERFETTO_SCHEMA "anettrace.perfetto.v1"
 #define NATIVE_PACKET_SEQUENCE_ID 0xa11e7001U
-#define NATIVE_RING_MAX_BYTES (64ULL*1024*1024)
+#define NATIVE_RING_MAX_BYTES 128
 #define NATIVE_OVERVIEW_WINDOW_NS 1000000000ULL
 #define NATIVE_OVERVIEW_MAX_EVENTS 4096
 #define TRACE_ENABLE (1 << 1)
@@ -141,9 +142,19 @@ int main(int argc, char **argv) {
     if (strstr(argv[3],"ring")) {
         struct proto_buffer event={};
         native_ring_window_ns=1000000000ULL;
+        assert(!perfetto_window_open(&native_ring_packets.spill,argv[1],native_ring_window_ns));
         native_event_start(&event,3,7,"early_marker","test");
         native_event_write(strstr(argv[3],"capture-end") ? 9500000000ULL : 1000000000ULL,&event);
         proto_free(&event);
+        if (strstr(argv[3],"spill")) {
+            for (unsigned i=0; i<=200; i++) {
+                struct proto_buffer marker={};
+                native_event_start(&marker,3,7,"consecutive","test");
+                native_event_write(15000000000ULL + i*25000000ULL,&marker);
+                proto_free(&marker);
+            }
+            assert(native_ring_packets.spill.start_ns && !native_ring_capacity_truncated);
+        }
     }
     if (strstr(argv[3],"capture-end"))
         capture_end_ns=10000000000ULL;
@@ -165,7 +176,8 @@ int main(int argc, char **argv) {
                          function(source, "perfetto_export_close") + body)
         result = subprocess.run(
             ["cc", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
-             "-Wno-unused-variable", "-pthread", str(cfile), "-o", str(cls.binary)],
+             "-Wno-unused-variable", "-pthread", "-I", str(ROOT), str(cfile),
+             str(ROOT / "src/perfetto_trim.c"), "-o", str(cls.binary)],
             text=True, capture_output=True)
         if result.returncode:
             raise AssertionError(result.stderr)
@@ -228,6 +240,15 @@ int main(int argc, char **argv) {
         self.assertEqual(end["ts_ns"], 10_000_000_000)
         native_end = next(packet for packet in trace.packet if packet.track_event.name == "trace_end")
         self.assertEqual(native_end.timestamp, 10_000_000_000)
+
+    def test_ring_spills_across_rotations_without_shortening_the_window(self):
+        _, trace = self.run_case("ring-spill")
+        timestamps = [p.timestamp for p in trace.packet if p.track_event.name == "consecutive"]
+        self.assertEqual(timestamps, list(range(19_000_000_000, END_TS + 1, 25_000_000)))
+        ring = next(p for p in trace.packet if p.track_event.name == "ring_buffer")
+        fields = {a.name: int(a.string_value) for a in ring.track_event.debug_annotations}
+        self.assertGreater(fields["retained_bytes"], 128)
+        self.assertEqual(fields["capacity_truncated"], 0)
 
     def test_late_queue_loss_cannot_evict_the_retained_ring_window(self):
         records, trace = self.run_case("ring-loss-capture-end")
