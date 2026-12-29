@@ -21,6 +21,23 @@ struct byte_buffer {
 	size_t capacity;
 };
 
+struct ftrace_cpu {
+	struct ftrace_cpu *next;
+	uint64_t sequence, cpu, overrun, commit_overrun, dropped;
+};
+
+struct packet_sequence {
+	struct packet_sequence *next;
+	uint64_t id;
+};
+
+struct copy_state {
+	struct byte_buffer deferred_reads;
+	struct ftrace_cpu *baselines;
+	struct packet_sequence *sequences;
+	bool setup_errors;
+};
+
 struct wire_field {
 	const unsigned char *start;
 	const unsigned char *payload;
@@ -297,7 +314,7 @@ static int packet_metadata(const unsigned char *packet, size_t size,
 			   uint64_t *timestamp, uint64_t *clock_id,
 			   uint64_t *sequence_id,
 			   uint64_t *default_clock_id,
-			   bool *has_timestamp, bool *has_ftrace,
+			   bool *has_timestamp, bool *keep_packet,
 			   bool *has_sequence, bool *has_default_clock)
 {
 	const unsigned char *cursor = packet;
@@ -306,7 +323,7 @@ static int packet_metadata(const unsigned char *packet, size_t size,
 	*timestamp = 0;
 	*clock_id = 0;
 	*has_timestamp = false;
-	*has_ftrace = false;
+	*keep_packet = false;
 	*has_sequence = false;
 	*has_default_clock = false;
 	while (cursor < end) {
@@ -323,8 +340,10 @@ static int packet_metadata(const unsigned char *packet, size_t size,
 		} else if (field.number == 10 && field.wire == 0) {
 			*sequence_id = field.value;
 			*has_sequence = true;
-		} else if (field.number == 1 && field.wire == 2) {
-			*has_ftrace = true;
+		} else if ((field.number == 1 || field.number == 2) && field.wire == 2) {
+			/* Ftrace is trimmed per event. ProcessTree updates preceding
+			 * the cutoff can still describe threads active in the window. */
+			*keep_packet = true;
 		} else if (field.number == 59 && field.wire == 2) {
 			err = message_varint(&field, 58, default_clock_id,
 					     has_default_clock);
@@ -347,13 +366,13 @@ static int trim_packet(const unsigned char *packet, size_t size,
 	const unsigned char *cursor = packet;
 	const unsigned char *end = packet + size;
 	uint64_t timestamp, clock_id, sequence_id = 0, default_clock_id = 0;
-	bool has_timestamp, has_ftrace, has_sequence, has_default_clock;
+	bool has_timestamp, keep_packet, has_sequence, has_default_clock;
 	int err;
 
 	*keep = false;
 	err = packet_metadata(packet, size, &timestamp, &clock_id,
 			      &sequence_id, &default_clock_id,
-			      &has_timestamp, &has_ftrace,
+			      &has_timestamp, &keep_packet,
 			      &has_sequence, &has_default_clock);
 	if (err)
 		return err;
@@ -364,7 +383,7 @@ static int trim_packet(const unsigned char *packet, size_t size,
 	}
 	if (!clock_id && has_sequence)
 		clock_default_get(state, sequence_id, &clock_id);
-	if (!has_ftrace && has_timestamp) {
+	if (!keep_packet && has_timestamp) {
 		if ((!clock_id || clock_id == PERFETTO_CLOCK_BOOTTIME) &&
 		    timestamp < boottime_cutoff_ns)
 			return 0;
@@ -528,6 +547,453 @@ static int trim_stream_packets(int input_fd, int output_fd,
 		if (err)
 			return err;
 	}
+}
+
+void perfetto_window_close(struct perfetto_window *window)
+{
+	if (window->previous)
+		fclose(window->previous);
+	if (window->current)
+		fclose(window->current);
+	if (window->pending) {
+		free(window->pending->data);
+		free(window->pending);
+	}
+	memset(window, 0, sizeof(*window));
+}
+
+/* Android has no general-purpose /tmp. Use the output filesystem and unlink
+ * immediately so cancellation or a process crash cannot leave stale segments. */
+static int open_segment(const char *path, FILE **file)
+{
+	char name[PATH_MAX];
+	int fd, err;
+
+	if (snprintf(name, sizeof(name), "%s.XXXXXX", path) >= (int)sizeof(name))
+		return -ENAMETOOLONG;
+	fd = mkstemp(name);
+	if (fd < 0)
+		return -errno;
+	if (unlink(name) || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+	    !(*file = fdopen(fd, "w+b"))) {
+		err = -errno;
+		close(fd);
+		return err;
+	}
+	return 0;
+}
+
+int perfetto_window_open(struct perfetto_window *window, const char *path,
+			 uint64_t span_ns)
+{
+	int err;
+
+	memset(window, 0, sizeof(*window));
+	window->span_ns = span_ns;
+	err = open_segment(path, &window->current);
+	if (!err)
+		err = open_segment(path, &window->previous);
+	if (err)
+		perfetto_window_close(window);
+	return err;
+}
+
+int perfetto_window_write(struct perfetto_window *window, uint64_t now_ns,
+			  const void *data, size_t size)
+{
+	if (!window->start_ns)
+		window->start_ns = now_ns;
+	if (now_ns > window->start_ns && now_ns - window->start_ns >= window->span_ns) {
+		FILE *next = window->previous;
+
+		if (fflush(window->current) || fseeko(next, 0, SEEK_SET) ||
+		    ftruncate(fileno(next), 0))
+			return -errno;
+		window->previous = window->current;
+		window->current = next;
+		window->start_ns = now_ns;
+	}
+	if (fwrite(data, 1, size, window->current) != size)
+		return errno ? -errno : -EIO;
+	return 0;
+}
+
+/* Use session-local TraceStats.BufferStats, not the service-wide discard
+ * counters, which also include earlier, unrelated traces. */
+static int check_trace_stats(const struct wire_field *stats)
+{
+	const unsigned char *cursor = stats->payload;
+
+	while (cursor < stats->end) {
+		struct wire_field buffer;
+		const unsigned char *p;
+		int err = next_field(&cursor, stats->end, &buffer);
+
+		if (err)
+			return err;
+		if (buffer.wire == 0 &&
+		    ((buffer.number == 14 && buffer.value) ||      /* flushes_failed */
+		     (buffer.number == 15 && buffer.value == 2))) /* final_flush_outcome */
+			return -ENOBUFS;
+		if (buffer.number != 1 || buffer.wire != 2)
+			continue;
+		p = buffer.payload;
+		while (p < buffer.end) {
+			struct wire_field field;
+
+			err = next_field(&p, buffer.end, &field);
+			if (err)
+				return err;
+			if (field.wire != 0 || !field.value)
+				continue;
+			switch (field.number) {
+			case 3:  /* chunks_overwritten */
+			case 6:  /* patches_failed */
+			case 9:  /* abi_violations */
+			case 13: /* bytes_overwritten */
+			case 18: /* chunks_discarded */
+			case 19: /* trace_writer_packet_loss */
+				return -ENOBUFS;
+			}
+		}
+	}
+	return 0;
+}
+
+/* Compare the same producer and CPU. Kernel counters may already be nonzero
+ * at START_OF_TRACE, and a lost page may have no subsequent event bundle. */
+static int check_cpu_stats(struct copy_state *state, const struct wire_field *stats,
+			   uint64_t sequence, uint64_t phase)
+{
+	struct ftrace_cpu current = { .sequence = sequence }, *baseline;
+	const unsigned char *cursor = stats->payload;
+
+	while (cursor < stats->end) {
+		struct wire_field field;
+		int err = next_field(&cursor, stats->end, &field);
+
+		if (err)
+			return err;
+		if (field.wire != 0)
+			continue;
+		switch (field.number) {
+		case 1: current.cpu = field.value; break;
+		case 3: current.overrun = field.value; break;
+		case 4: current.commit_overrun = field.value; break;
+		case 8: current.dropped = field.value; break;
+		}
+	}
+	for (baseline = state->baselines; baseline; baseline = baseline->next)
+		if (baseline->sequence == sequence && baseline->cpu == current.cpu)
+			break;
+	if (phase == 1) {
+		if (!baseline) {
+			baseline = malloc(sizeof(*baseline));
+			if (!baseline)
+				return -ENOMEM;
+			baseline->next = state->baselines;
+			state->baselines = baseline;
+		}
+		current.next = baseline->next;
+		*baseline = current;
+	} else if (phase == 2 && baseline &&
+		   (current.overrun > baseline->overrun ||
+		    current.commit_overrun > baseline->commit_overrun ||
+		    current.dropped > baseline->dropped)) {
+		return -ENOBUFS;
+	}
+	return 0;
+}
+
+static int check_ftrace(struct copy_state *state, const struct wire_field *message,
+			uint64_t sequence)
+{
+	const unsigned char *cursor = message->payload;
+	uint64_t phase = 0;
+	bool present;
+	int err;
+
+	if (message->number == 34) {
+		err = message_varint(message, 1, &phase, &present);
+		if (err)
+			return err;
+	}
+	while (cursor < message->end) {
+		struct wire_field field;
+
+		err = next_field(&cursor, message->end, &field);
+		if (err)
+			return err;
+		if (message->number == 1) { /* FtraceEventBundle */
+			if ((field.number == 3 && field.value) || /* lost_events */
+			    field.number == 8) /* error */
+				return -ENOBUFS;
+			continue;
+		}
+		/* FtraceStats */
+		if (field.number == 9) /* ftrace_parse_errors */
+			return -ENOBUFS;
+		if (field.wire != 2)
+			continue;
+		if (field.number == 2) {
+			err = check_cpu_stats(state, &field, sequence, phase);
+			if (err)
+				return err;
+		} else if ((field.number == 5 || field.number == 6 ||
+			    field.number == 7 || field.number == 13) && field.payload_size) {
+			static const char sched_switch[] = "sched/sched_switch";
+
+			if ((field.number == 6 || field.number == 7) &&
+			    field.payload_size == sizeof(sched_switch) - 1 &&
+			    !memcmp(field.payload, sched_switch, sizeof(sched_switch) - 1))
+				return -ENODATA;
+			/* Atrace or optional ftrace features unavailable on this ROM. */
+			state->setup_errors = true;
+		}
+	}
+	return 0;
+}
+
+/* A sparse writer may lose a chunk after the last TraceStats snapshot.
+ * Perfetto also marks the first packet of each sequence as dropped, even
+ * on older producers that do not emit first_packet_on_sequence. */
+static int check_sequence(struct copy_state *state, uint64_t id, bool dropped)
+{
+	struct packet_sequence *seq;
+
+	for (seq = state->sequences; seq; seq = seq->next)
+		if (seq->id == id)
+			return dropped ? -ENOBUFS : 0;
+	seq = malloc(sizeof(*seq));
+	if (!seq)
+		return -ENOMEM;
+	seq->id = id;
+	seq->next = state->sequences;
+	state->sequences = seq;
+	return 0;
+}
+
+static int check_packet(struct copy_state *state, const unsigned char *cursor,
+			const unsigned char *end, bool *read_completed)
+{
+	struct wire_field ftrace_stats = {};
+	uint64_t sequence = 0, machine = 0, dropped = 0;
+	bool first = false;
+
+	while (cursor < end) {
+		struct wire_field field;
+		int err = next_field(&cursor, end, &field);
+
+		if (err)
+			return err;
+		if (field.wire == 0) {
+			switch (field.number) {
+			case 10: sequence = field.value; break;
+			case 42: dropped = field.value; break;
+			case 87: first = field.value; break;
+			case 98: machine = field.value; break;
+			}
+		}
+		if (field.wire != 2)
+			continue;
+		if (field.number == 35) { /* TracePacket.trace_stats */
+			err = check_trace_stats(&field);
+		} else if (field.number == 69) { /* TracingServiceEvent */
+			uint64_t value = 0;
+			bool present;
+
+			err = message_varint(&field, 4, &value, &present);
+			if (!err && present && value)
+				*read_completed = true;
+		} else if (field.number == 1)
+			err = check_ftrace(state, &field, 0);
+		else if (field.number == 34)
+			ftrace_stats = field;
+		if (err)
+			return err;
+	}
+	/* The id can follow both the loss flag and the FtraceStats payload. */
+	if (dropped > 1 || (dropped && !sequence))
+		return -ENOBUFS;
+	if (sequence) {
+		int err;
+
+		sequence |= machine << 32;
+		err = check_sequence(state, sequence, dropped && !first);
+		if (err)
+			return err;
+	}
+	return ftrace_stats.payload ? check_ftrace(state, &ftrace_stats, sequence) : 0;
+}
+
+/* Both a live pipe and a saved system trace may split a packet across reads.
+ * Keep the original bytes and buffer at most one incomplete packet. */
+static int consume_packets(struct byte_buffer *buffer, struct perfetto_window *window,
+			   int output_fd, uint64_t now_ns, const void *data, size_t size,
+			   struct copy_state *copy)
+{
+	const unsigned char *cursor, *end, *start;
+	int err;
+
+	err = buffer_append(buffer, data, size);
+	if (err)
+		return err;
+	start = cursor = buffer->data;
+	end = cursor + buffer->size;
+	while (cursor < end) {
+		const unsigned char *payload;
+		uint64_t length;
+		size_t packet_size;
+		bool header = false;
+
+		if (*cursor != 0x0a) /* Trace.packet */
+			return -EBADMSG;
+		err = decode_varint(cursor + 1, end, &length, &payload);
+		if (err) {
+			if (end - cursor > 10)
+				return err;
+			break;
+		}
+		if (length > (uint64_t)(end - payload))
+			break;
+		packet_size = (size_t)(payload - cursor) + length;
+		if (!window) {
+			bool read_completed = false;
+
+			err = check_packet(copy, payload, payload + length, &read_completed);
+			if (err)
+				return err;
+			/* The default importer retires old timestamps on these
+			 * notifications. Late FrameTimeline events can still refer
+			 * to them. Preserve every notification after the data. */
+			if (read_completed) {
+				err = write_exact(output_fd, start, cursor - start);
+				if (!err)
+					err = buffer_append(&copy->deferred_reads, cursor, packet_size);
+				if (err)
+					return err;
+				start = cursor + packet_size;
+			}
+			cursor += packet_size;
+			continue;
+		}
+		/* A process can start after the initial scan and remain active for
+		 * many rotations. Its only ProcessTree update must outlive the
+		 * event segment it arrived in. Stream these packets to the header. */
+		{
+			const unsigned char *p = payload;
+			const unsigned char *limit = payload + length;
+
+			while (p < limit) {
+				struct wire_field field;
+
+				err = next_field(&p, limit, &field);
+				if (err)
+					return err;
+				if (field.number == 2 && field.wire == 2) {
+					header = true;
+					break;
+				}
+				if (!window->start_ns &&
+				    (field.number == 6 || field.number == 33 ||
+				     field.number == 36 || field.number == 45 ||
+				     field.number == 89 || field.number == 124)) {
+					/* Clock, config, sync marker, system info, UUID, provenance. */
+					header = true;
+					break;
+				}
+			}
+		}
+		if (header)
+			err = write_exact(output_fd, cursor, packet_size);
+		else
+			err = perfetto_window_write(window, now_ns, cursor, packet_size);
+		if (err)
+			return err;
+		cursor += packet_size;
+	}
+	if (!window) {
+		err = write_exact(output_fd, start, cursor - start);
+		if (err)
+			return err;
+	}
+	buffer->size = (size_t)(end - cursor);
+	if (buffer->size)
+		memmove(buffer->data, cursor, buffer->size);
+	return 0;
+}
+
+int perfetto_window_feed(struct perfetto_window *window, int header_fd, uint64_t now_ns,
+			 const void *data, size_t size)
+{
+	if (!window->pending) {
+		window->pending = calloc(1, sizeof(*window->pending));
+		if (!window->pending)
+			return -ENOMEM;
+	}
+	return consume_packets(window->pending, window, header_fd, now_ns, data, size, NULL);
+}
+
+int perfetto_copy_checked(int input_fd, int output_fd, bool *setup_errors)
+{
+	struct byte_buffer pending = {};
+	struct copy_state copy = {};
+	unsigned char block[64 * 1024];
+	int err = 0;
+
+	while (!err) {
+		ssize_t bytes = read(input_fd, block, sizeof(block));
+
+		if (bytes < 0 && errno == EINTR)
+			continue;
+		if (bytes <= 0) {
+			err = bytes < 0 ? -errno : (pending.size ? -EBADMSG : 0);
+			break;
+		}
+		err = consume_packets(&pending, NULL, output_fd, 0, block,
+				      (size_t)bytes, &copy);
+	}
+	if (!err)
+		err = write_exact(output_fd, copy.deferred_reads.data, copy.deferred_reads.size);
+	if (setup_errors)
+		*setup_errors = copy.setup_errors;
+	while (copy.sequences) {
+		struct packet_sequence *seq = copy.sequences;
+
+		copy.sequences = seq->next;
+		free(seq);
+	}
+	while (copy.baselines) {
+		struct ftrace_cpu *cpu = copy.baselines;
+
+		copy.baselines = cpu->next;
+		free(cpu);
+	}
+	free(copy.deferred_reads.data);
+	free(pending.data);
+	return err;
+}
+
+int perfetto_window_save(struct perfetto_window *window, int output_fd,
+			 uint64_t boottime_cutoff_ns, uint64_t monotonic_cutoff_ns)
+{
+	struct trim_state state = {};
+	FILE *parts[] = { window->previous, window->current };
+	int err = 0;
+	unsigned int i;
+
+	for (i = 0; i < 2 && !err; i++) {
+		if (fflush(parts[i]) || fseeko(parts[i], 0, SEEK_SET))
+			err = -errno;
+		else
+			err = trim_stream_packets(fileno(parts[i]), output_fd,
+						  boottime_cutoff_ns,
+						  monotonic_cutoff_ns, &state);
+	}
+	trim_state_free(&state);
+	if (!err && window->pending && window->pending->size)
+		err = -EBADMSG;
+	return err;
 }
 
 int perfetto_trim_stream(int input_fd, int output_fd,

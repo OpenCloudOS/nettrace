@@ -22,6 +22,7 @@ class ProbeStatusExportTests(unittest.TestCase):
         cls.base = Path(cls.tmp.name)
         prelude = r'''
 #include <assert.h>
+#include "src/perfetto_trim.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
@@ -38,7 +39,7 @@ typedef uint8_t u8;
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define PERFETTO_SCHEMA "anettrace.perfetto.v1"
 #define NATIVE_PACKET_SEQUENCE_ID 0xa11e7001U
-#define NATIVE_RING_MAX_BYTES (64ULL*1024*1024)
+#define NATIVE_RING_MAX_BYTES 128
 #define NATIVE_OVERVIEW_WINDOW_NS 1000000000ULL
 #define NATIVE_OVERVIEW_MAX_EVENTS 4096
 #define TRACE_ENABLE (1 << 1)
@@ -129,11 +130,31 @@ static void write_clock_snapshot(void) {
 }
 static void write_clock_snapshot_if_due(void) {}
 '''
+        freq = r'''
+#define CPU_FREQ_INTERVAL_NS 500000000ULL
+static long cpu_freq_count = 3;
+static u64 last_cpu_freq_ns;
+static bool cpu_freq_warned;
+static FILE *mock_cpufreq(const char *path, const char *mode) {
+    if (strstr(path, "/cpu1/")) return NULL;
+    FILE *file = tmpfile();
+    assert(file);
+    fputs(strstr(path, "/cpu0/") ? "500000\n" : "1200000\n", file);
+    rewind(file);
+    return file;
+}
+#define fopen mock_cpufreq
+''' + function(source, "sample_cpu_frequency") + "\n#undef fopen\n"
         body = r'''
 int main(int argc, char **argv) {
     assert(argc==4);
     native_file=fopen(argv[1],"wb"); export_file=fopen(argv[2],"w");
     assert(native_file && export_file);
+    if (!strcmp(argv[3],"frequency")) {
+        sample_cpu_frequency(1000000000ULL);
+        sample_cpu_frequency(1499999999ULL);
+        sample_cpu_frequency(1500000000ULL);
+    }
     trace_ctx.args.trace_tags=strstr(argv[3],"tags") != NULL;
     if (!strcmp(argv[3],"healthy"))
         for (unsigned i=0; i<ARRAY_SIZE(selected); i++)
@@ -141,9 +162,19 @@ int main(int argc, char **argv) {
     if (strstr(argv[3],"ring")) {
         struct proto_buffer event={};
         native_ring_window_ns=1000000000ULL;
+        assert(!perfetto_window_open(&native_ring_packets.spill,argv[1],native_ring_window_ns));
         native_event_start(&event,3,7,"early_marker","test");
         native_event_write(strstr(argv[3],"capture-end") ? 9500000000ULL : 1000000000ULL,&event);
         proto_free(&event);
+        if (strstr(argv[3],"spill")) {
+            for (unsigned i=0; i<=200; i++) {
+                struct proto_buffer marker={};
+                native_event_start(&marker,3,7,"consecutive","test");
+                native_event_write(15000000000ULL + i*25000000ULL,&marker);
+                proto_free(&marker);
+            }
+            assert(native_ring_packets.spill.start_ns && !native_ring_capacity_truncated);
+        }
     }
     if (strstr(argv[3],"capture-end"))
         capture_end_ns=10000000000ULL;
@@ -159,13 +190,14 @@ int main(int argc, char **argv) {
         cfile = cls.base / "probe_status.c"
         cls.binary = cls.base / "probe_status"
         cfile.write_text(prelude + structures + state + protos + queue + global_track +
-                         event_helpers + status + clock_stub +
+                         event_helpers + status + clock_stub + freq +
                          function(source, "perfetto_export_lost") +
                          function(source, "perfetto_export_queue_lost") +
                          function(source, "perfetto_export_close") + body)
         result = subprocess.run(
             ["cc", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
-             "-Wno-unused-variable", "-pthread", str(cfile), "-o", str(cls.binary)],
+             "-Wno-unused-variable", "-pthread", "-I", str(ROOT), str(cfile),
+             str(ROOT / "src/perfetto_trim.c"), "-o", str(cls.binary)],
             text=True, capture_output=True)
         if result.returncode:
             raise AssertionError(result.stderr)
@@ -209,6 +241,12 @@ int main(int argc, char **argv) {
             self.assertEqual((args["status"], args["reason"], args["coverage"]),
                              ("unavailable", "ambiguous_symbol", "degraded"))
 
+    def test_offline_cpu_does_not_shift_other_cores_or_drop_the_snapshot(self):
+        records, _ = self.run_case("frequency")
+        samples = [r for r in records if r["type"] == "cpu_frequency"]
+        self.assertEqual([r["ts_ns"] for r in samples], [1_000_000_000, 1_500_000_000])
+        self.assertEqual([r["cpufreq_khz"] for r in samples], [[500000, 0, 1200000]] * 2)
+
     def test_kernel_and_queue_loss_are_counted_once_and_queue_is_identified(self):
         records, trace = self.run_case("loss")
         end = next(record for record in records if record["type"] == "trace_end")
@@ -228,6 +266,15 @@ int main(int argc, char **argv) {
         self.assertEqual(end["ts_ns"], 10_000_000_000)
         native_end = next(packet for packet in trace.packet if packet.track_event.name == "trace_end")
         self.assertEqual(native_end.timestamp, 10_000_000_000)
+
+    def test_ring_spills_across_rotations_without_shortening_the_window(self):
+        _, trace = self.run_case("ring-spill")
+        timestamps = [p.timestamp for p in trace.packet if p.track_event.name == "consecutive"]
+        self.assertEqual(timestamps, list(range(19_000_000_000, END_TS + 1, 25_000_000)))
+        ring = next(p for p in trace.packet if p.track_event.name == "ring_buffer")
+        fields = {a.name: int(a.string_value) for a in ring.track_event.debug_annotations}
+        self.assertGreater(fields["retained_bytes"], 128)
+        self.assertEqual(fields["capacity_truncated"], 0)
 
     def test_late_queue_loss_cannot_evict_the_retained_ring_window(self):
         records, trace = self.run_case("ring-loss-capture-end")

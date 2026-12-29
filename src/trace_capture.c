@@ -4,7 +4,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,9 +46,15 @@ struct capture_state {
 	char network_trace[PATH_MAX];
 	char config[PATH_MAX];
 	__u32 window_s;
-	u64 stop_boottime_ns;
+	_Atomic u64 stop_boottime_ns;
 	u64 stop_monotonic_ns;
 	bool ring_buffer;
+	_Atomic off_t ring_bytes;
+	struct perfetto_window window;
+	pthread_t reader;
+	bool reader_started;
+	atomic_bool reader_done;
+	int ring_input, ring_output, ring_error;
 	bool stop_requested;
 	bool started;
 	bool startup_complete;
@@ -61,8 +69,14 @@ struct capture_state {
 
 static struct capture_state capture;
 
+/* The tracepoint only fires on changes. Sample quiet CPUs as well. */
+#define CPU_FREQ_POLL \
+	"data_sources: { config { name: \"linux.sys_stats\" target_buffer: 1 " \
+	"sys_stats_config { cpufreq_period_ms: 500 } } }\n"
+
 static const char sched_perfetto_config[] =
 	"buffers: { size_kb: 32768 fill_policy: RING_BUFFER }\n"
+	"buffers: { size_kb: 2048 fill_policy: RING_BUFFER }\n"
 	"data_sources: { config { name: \"linux.ftrace\" target_buffer: 0 "
 	"ftrace_config {\n"
 	"ftrace_events: \"sched/sched_switch\"\n"
@@ -71,11 +85,13 @@ static const char sched_perfetto_config[] =
 	"ftrace_events: \"sched/sched_process_exec\"\n"
 	"ftrace_events: \"sched/sched_process_exit\"\n"
 	"ftrace_events: \"power/suspend_resume\"\n"
+	"ftrace_events: \"power/cpu_frequency\"\n"
 	"%s"
 	"} } }\n"
-	"data_sources: { config { name: \"linux.process_stats\" target_buffer: 0 "
+	"data_sources: { config { name: \"linux.process_stats\" target_buffer: 1 "
 	"process_stats_config { scan_all_processes_on_start: true "
 	"proc_stats_poll_ms: 1000 } } }\n"
+	CPU_FREQ_POLL
 	"%s"
 	"%s";
 
@@ -110,15 +126,16 @@ static const char ui_perfetto_config[] =
 	"ftrace_events: \"task/task_newtask\"\n"
 	"ftrace_events: \"task/task_rename\"\n"
 	"ftrace_events: \"power/suspend_resume\"\n"
+	"ftrace_events: \"power/cpu_frequency\"\n"
 	"%s"
 	"buffer_size_kb: 16384\n"
 	"drain_period_ms: 500\n"
 	"} } }\n"
+	CPU_FREQ_POLL
 	"data_sources: { config { name: "
 	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
 	"%s"
-	"%s"
-	"incremental_state_config { clear_period_ms: 5000 }\n";
+	"%s";
 
 /*
  * Based on ui_perfetto_config, adding ftrace_print and ftrace/print to capture
@@ -158,16 +175,17 @@ static const char oplus_perfetto_config[] =
 	"ftrace_events: \"task/task_newtask\"\n"
 	"ftrace_events: \"task/task_rename\"\n"
 	"ftrace_events: \"power/suspend_resume\"\n"
+	"ftrace_events: \"power/cpu_frequency\"\n"
 	"ftrace_events: \"ftrace/print\"\n"
 	"%s"
 	"buffer_size_kb: 24576\n"
 	"drain_period_ms: 500\n"
 	"} } }\n"
+	CPU_FREQ_POLL
 	"data_sources: { config { name: "
 	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
 	"%s"
-	"%s"
-	"incremental_state_config { clear_period_ms: 5000 }\n";
+	"%s";
 
 /* Keep this aligned with PerfAllInOne's full perfetto_cfg.pbtx profile. */
 static const char full_perfetto_config[] =
@@ -235,6 +253,7 @@ static const char full_perfetto_config[] =
 	"} } }\n"
 	"data_sources: { config { name: \"linux.sys_stats\" target_buffer: 1 "
 	"sys_stats_config {\n"
+	"cpufreq_period_ms: 500\n"
 	"meminfo_period_ms: 1000\n"
 	"meminfo_counters: MEMINFO_MEM_TOTAL\n"
 	"meminfo_counters: MEMINFO_MEM_FREE\n"
@@ -281,8 +300,7 @@ static const char full_perfetto_config[] =
 	"raw_push_atom_id: 100195\n"
 	"} } }\n"
 	"%s"
-	"%s"
-	"incremental_state_config { clear_period_ms: 5000 }\n";
+	"%s";
 
 static int make_default_name(char *path, size_t size, const char *directory)
 {
@@ -389,6 +407,7 @@ static const char *oplus_sched_assist_debug_path(void)
 static void oplus_sched_assist_enable(void)
 {
 	const char *path = oplus_sched_assist_debug_path();
+	const char *value;
 	char buf[sizeof(capture.oplus_debug_orig)];
 	ssize_t count;
 	size_t len;
@@ -420,12 +439,16 @@ static void oplus_sched_assist_enable(void)
 		       buf[len - 1] == ' ' || buf[len - 1] == '\t'))
 		len--;
 	buf[len] = '\0';
-	if (!len) {
-		pr_warn("unexpected empty value in %s; continuing without sched_assist UX state\n",
+	/* ColorOS can read back "debug_enabled=0" but accepts only the number. */
+	value = buf;
+	if (!strncmp(value, "debug_enabled=", strlen("debug_enabled=")))
+		value += strlen("debug_enabled=");
+	if (!*value || strspn(value, "0123456789") != strlen(value)) {
+		pr_warn("unexpected value in %s; continuing without sched_assist UX state\n",
 			path);
 		return;
 	}
-	if (!strcmp(buf, "1"))
+	if (!strcmp(value, "1"))
 		return;
 
 	fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
@@ -442,7 +465,7 @@ static void oplus_sched_assist_enable(void)
 			path, strerror(-err));
 		return;
 	}
-	memcpy(capture.oplus_debug_orig, buf, len + 1);
+	strcpy(capture.oplus_debug_orig, value);
 	capture.oplus_debug_modified = true;
 	pr_info("enabled %s (original value: %s)\n", path, capture.oplus_debug_orig);
 }
@@ -475,14 +498,18 @@ static void oplus_sched_assist_restore(void)
 		pr_warn("failed to restore %s: %s\n", path, strerror(-err));
 }
 
+static bool perfetto_supports_write_flush(void);
+
 static int write_config(__u32 duration_s, const char *profile,
 			const char *custom_config, bool ring_buffer)
 {
 	const char *template;
 	char config_text[16384];
 	char duration_line[64] = {};
-	const char *flush_line = ring_buffer ? "" :
-		"flush_period_ms: 30000\n";
+	/* Flushing producers alone leaves the central ring unread until stop. */
+	const char *file_config = PERFETTO_FILE_STREAMING
+		"flush_period_ms: 30000\n"
+		"incremental_state_config { clear_period_ms: 5000 }\n";
 	const char *compact_sched = ring_buffer ?
 		"compact_sched { enabled: false }\n" :
 		"compact_sched { enabled: true }\n";
@@ -495,7 +522,7 @@ static int write_config(__u32 duration_s, const char *profile,
 	capture.config_created = true;
 	if (custom_config) {
 		err = perfetto_config_write_custom(fd, custom_config, duration_s,
-						   ring_buffer);
+						   ring_buffer, perfetto_supports_write_flush());
 		goto close_config;
 	}
 
@@ -508,7 +535,7 @@ static int write_config(__u32 duration_s, const char *profile,
 			 "duration_ms: %llu\n",
 			 ((unsigned long long)duration_s + 1) * 1000);
 	length = snprintf(config_text, sizeof(config_text), template,
-			  compact_sched, duration_line, flush_line);
+			  compact_sched, duration_line, file_config);
 	if (length < 0 || length >= (int)sizeof(config_text))
 		err = -EOVERFLOW;
 	else
@@ -516,6 +543,107 @@ static int write_config(__u32 duration_s, const char *profile,
 close_config:
 	if (close(fd) && !err)
 		err = -errno;
+	return err;
+}
+
+static int prepare_ring(int *system_fd)
+{
+	int fds[2], err;
+
+	capture.ring_output = open(capture.system_trace,
+				   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (capture.ring_output < 0)
+		return -errno;
+	capture.system_created = true;
+	err = perfetto_window_open(&capture.window, capture.output,
+				   (u64)capture.window_s * 1000000000ULL);
+	if (err)
+		return err;
+	if (pipe(fds))
+		return -errno;
+	capture.ring_input = fds[0];
+	*system_fd = fds[1];
+	return 0;
+}
+
+/* Drain the service independently of network polling. In particular a
+ * quiet network or a slow BPF startup must not block the Perfetto writer. */
+static void *read_ring(void *unused)
+{
+	struct pollfd input = { .fd = capture.ring_input, .events = POLLIN };
+	unsigned char block[64 * 1024];
+	int err = 0;
+
+	(void)unused;
+	for (;;) {
+		struct timespec now;
+		u64 timestamp;
+		ssize_t bytes;
+		int ready = poll(&input, 1, 200);
+
+		if (ready < 0) {
+			if (errno == EINTR)
+				continue;
+			err = -errno;
+			break;
+		}
+		if (!ready) {
+			if (capture.reader_done) {
+				err = -ETIMEDOUT;
+				break;
+			}
+			continue;
+		}
+		bytes = read(input.fd, block, sizeof(block));
+		if (bytes < 0 && errno == EINTR)
+			continue;
+		if (bytes <= 0) {
+			err = bytes < 0 ? -errno : 0;
+			break;
+		}
+		capture.ring_bytes += bytes;
+		if (clock_gettime(CLOCK_BOOTTIME, &now)) {
+			err = -errno;
+			break;
+		}
+		/* Final flush may outlast the window. Freeze eviction at stop. */
+		timestamp = capture.stop_boottime_ns;
+		if (!timestamp)
+			timestamp = (u64)now.tv_sec * 1000000000ULL + now.tv_nsec;
+		err = perfetto_window_feed(&capture.window, capture.ring_output,
+					   timestamp, block, (size_t)bytes);
+		if (err)
+			break;
+	}
+	close(input.fd);
+	capture.ring_error = err;
+	if (err && !capture.reader_done)
+		kill(getpid(), SIGTERM);
+	return NULL;
+}
+
+static int finish_ring(u64 boottime_cutoff_ns, u64 monotonic_cutoff_ns)
+{
+	int err = 0;
+
+	if (!capture.ring_buffer || capture.ring_output < 0)
+		return 0;
+	if (capture.reader_started) {
+		capture.reader_done = true;
+		pthread_join(capture.reader, NULL);
+		err = perfetto_window_save(&capture.window, capture.ring_output,
+					   boottime_cutoff_ns, monotonic_cutoff_ns);
+		if (capture.ring_error)
+			err = capture.ring_error;
+	} else if (capture.ring_input >= 0) {
+		close(capture.ring_input);
+	}
+	perfetto_window_close(&capture.window);
+	if (close(capture.ring_output) && !err)
+		err = -errno;
+	capture.ring_output = -1;
+	if (err)
+		pr_err("failed to save Perfetto ring window: %s\n", strerror(-err));
 	return err;
 }
 
@@ -583,7 +711,7 @@ static int wait_perfetto_stop(int *status, bool *stalled)
 			       capture.system_trace, strerror(err));
 			return -err;
 		}
-		size = file.st_size;
+		size = capture.ring_buffer ? capture.ring_bytes : file.st_size;
 		if (size > last_size)
 			last_growth_ms = now_ms;
 		last_size = size;
@@ -615,6 +743,10 @@ static int stop_perfetto(int *status)
 	bool stalled = false;
 
 	trace_capture_stop();
+	if (capture.child_reaped) {
+		*status = capture.child_status;
+		return 0;
+	}
 	err = wait_perfetto_stop(status, &stalled);
 	if (!err) {
 		capture.child_reaped = true;
@@ -640,11 +772,10 @@ static int stop_perfetto(int *status)
 	return err;
 }
 
-static int perfetto_supports_notify(bool *supported)
+static int perfetto_info(const char *option, char *text, size_t size)
 {
 	struct timespec start, now;
 	struct pollfd input;
-	char help[16384];
 	size_t used = 0;
 	int help_pipe[2], status, err = 0;
 	pid_t pid;
@@ -658,8 +789,8 @@ static int perfetto_supports_notify(bool *supported)
 		    dup2(help_pipe[1], STDERR_FILENO) < 0)
 			_exit(126);
 		close(help_pipe[1]);
-		execl("/system/bin/perfetto", "perfetto", "--help", NULL);
-		execlp("perfetto", "perfetto", "--help", NULL);
+		execl("/system/bin/perfetto", "perfetto", option, NULL);
+		execlp("perfetto", "perfetto", option, NULL);
 		_exit(127);
 	}
 	close(help_pipe[1]);
@@ -698,7 +829,7 @@ static int perfetto_supports_notify(bool *supported)
 			err = -EIO;
 			break;
 		}
-		count = read(input.fd, help + used, sizeof(help) - 1 - used);
+		count = read(input.fd, text + used, size - 1 - used);
 		if (count < 0) {
 			err = -errno;
 			break;
@@ -706,7 +837,7 @@ static int perfetto_supports_notify(bool *supported)
 		if (!count)
 			break;
 		used += count;
-		if (used == sizeof(help) - 1) {
+		if (used == size - 1) {
 			err = -EOVERFLOW;
 			break;
 		}
@@ -724,7 +855,28 @@ out:
 	/* Perfetto's normal --help path exits with 1 on Android. */
 	if (!WIFEXITED(status) || WEXITSTATUS(status) > 1)
 		return -ECHILD;
-	help[used] = '\0';
+	text[used] = '\0';
+	return 0;
+}
+
+static bool perfetto_supports_write_flush(void)
+{
+	char version[512];
+	unsigned int major;
+
+	/* v54 introduced AUTO, which can wait five seconds to flush sparse
+	 * writers even when we drain the central buffer four times a second. */
+	return !perfetto_info("--version", version, sizeof(version)) &&
+		sscanf(version, "Perfetto v%u", &major) == 1 && major >= 54;
+}
+
+static int perfetto_supports_notify(bool *supported)
+{
+	char help[16384];
+	int err = perfetto_info("--help", help, sizeof(help));
+
+	if (err)
+		return err;
 	if (!strstr(help, "--txt") ||
 	    (!strstr(help, "--config") && !strstr(help, "-c")) ||
 	    (!strstr(help, "--out") && !strstr(help, "-o")))
@@ -833,9 +985,11 @@ static int copy_file(int output_fd, const char *path)
 	return err;
 }
 
-static int merge_traces(u64 boottime_cutoff_ns, u64 monotonic_cutoff_ns)
+static int merge_traces(void)
 {
 	char temporary[PATH_MAX];
+	off_t system_start, end;
+	bool setup_errors;
 	int input_fd, fd, err;
 
 	err = temporary_path(temporary, sizeof(temporary), "combined");
@@ -844,27 +998,42 @@ static int merge_traces(u64 boottime_cutoff_ns, u64 monotonic_cutoff_ns)
 	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return -errno;
-	if (capture.ring_buffer) {
-		/* Shell can read the Perfetto trace but cannot create a trim file
-		 * beside it. Stream the trimmed packets into our output staging file.
-		 */
-		input_fd = open(capture.system_trace, O_RDONLY | O_CLOEXEC);
-		if (input_fd < 0) {
-			err = -errno;
-		} else {
-			err = perfetto_trim_stream(input_fd, fd, boottime_cutoff_ns,
-						   monotonic_cutoff_ns);
-			close(input_fd);
-		}
-	} else {
-		err = copy_file(fd, capture.system_trace);
-	}
-	if (!err)
-		err = file_nonempty(temporary);
-	if (!err && !capture.system_only)
+	/* Perfetto's periodic flush/read markers let Trace Processor retire
+	 * earlier timestamps. Supply our independent events before those markers
+	 * or the importer will discard the beginning of the network trace. */
+	if (!capture.system_only) {
 		err = copy_file(fd, capture.network_trace);
+		if (err)
+			goto close_output;
+	}
+	system_start = lseek(fd, 0, SEEK_CUR);
+	if (system_start < 0) {
+		err = -errno;
+		goto close_output;
+	}
+	input_fd = open(capture.system_trace, O_RDONLY | O_CLOEXEC);
+	if (input_fd < 0) {
+		err = -errno;
+		goto close_output;
+	}
+	err = perfetto_copy_checked(input_fd, fd, &setup_errors);
+	close(input_fd);
+	if (setup_errors)
+		pr_warn("some system events are unavailable on this device; check Perfetto metadata ftrace_setup_errors\n");
+	if (err == -ENOBUFS)
+		pr_err("Perfetto reported buffer overwrite, lost events or failed reads/flushes, trace is incomplete\n");
+	if (err == -ENODATA)
+		pr_err("Perfetto could not enable sched/sched_switch, trace is incomplete\n");
+	if (!err) {
+		end = lseek(fd, 0, SEEK_CUR);
+		if (end < 0)
+			err = -errno;
+		else if (end == system_start)
+			err = -ENODATA;
+	}
 	if (!err && fsync(fd))
 		err = -errno;
+close_output:
 	if (close(fd) && !err)
 		err = -errno;
 	if (!err && !access(capture.output, F_OK))
@@ -927,6 +1096,8 @@ int trace_capture_start(const char *output, __u32 duration_s,
 	int ready_pipe[2] = { -1, -1 };
 
 	memset(&capture, 0, sizeof(capture));
+	capture.ring_input = capture.ring_output = -1;
+	capture.ring_buffer = ring_buffer;
 	capture.system_only = system_only;
 	if (!duration_s || (!profile && !perfetto_config))
 		return -EINVAL;
@@ -952,12 +1123,21 @@ int trace_capture_start(const char *output, __u32 duration_s,
 	err = system_temporary_paths();
 	if (err)
 		goto fail;
+#ifdef ANETTRACE_ANDROID_TARGET
+	/* The relay owns this output. Android's labelled trace directory is
+	 * writable only by Perfetto, so stage beside the requested file. */
+	if (capture.ring_buffer) {
+		err = temporary_path(capture.system_trace, sizeof(capture.system_trace),
+				     "system");
+		if (err)
+			goto fail;
+	}
+#endif
 	err = perfetto_supports_notify(&notify_ready);
 	if (err) {
 		pr_err("failed to query Perfetto capabilities: %s\n", strerror(-err));
 		goto fail;
 	}
-	capture.ring_buffer = ring_buffer;
 	capture.window_s = duration_s;
 	err = write_config(duration_s + allowance_s,
 			   profile, perfetto_config, ring_buffer);
@@ -976,15 +1156,22 @@ int trace_capture_start(const char *output, __u32 duration_s,
 			err = -errno;
 			goto fail;
 		}
-		system_fd = open(capture.system_trace,
+		if (!capture.ring_buffer) {
+			system_fd = open(capture.system_trace,
 				 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-		if (system_fd < 0) {
-			err = -errno;
-			goto fail;
+			if (system_fd < 0) {
+				err = -errno;
+				goto fail;
+			}
+			capture.system_created = true;
 		}
-		capture.system_created = true;
 	}
 #endif
+	if (capture.ring_buffer) {
+		err = prepare_ring(&system_fd);
+		if (err)
+			goto fail;
+	}
 	if (!perfetto_config && !strcmp(profile, "oplus"))
 		oplus_sched_assist_enable();
 launch:
@@ -1027,13 +1214,16 @@ launch:
 			if (fcntl(ready_pipe[1], F_SETFD, 0) < 0)
 				_exit(126);
 		}
-		if (config_fd >= 0) {
-			if (dup2(config_fd, STDIN_FILENO) < 0 ||
-			    dup2(system_fd, STDOUT_FILENO) < 0 ||
-			    fcntl(STDIN_FILENO, F_SETFD, 0) < 0 ||
-			    fcntl(STDOUT_FILENO, F_SETFD, 0) < 0)
-				_exit(126);
-		}
+		if (capture.ring_input >= 0)
+			close(capture.ring_input);
+		if (config_fd >= 0 && (dup2(config_fd, STDIN_FILENO) < 0 ||
+		    fcntl(STDIN_FILENO, F_SETFD, 0) < 0))
+			_exit(126);
+		if (system_fd >= 0 && (dup2(system_fd, STDOUT_FILENO) < 0 ||
+		    fcntl(STDOUT_FILENO, F_SETFD, 0) < 0))
+			_exit(126);
+		if (capture.ring_buffer && system_fd != STDOUT_FILENO)
+			close(system_fd);
 		execv("/system/bin/perfetto", perfetto_args);
 		execvp("perfetto", perfetto_args);
 		_exit(127);
@@ -1051,6 +1241,15 @@ launch:
 	 */
 	capture.system_created = true;
 	capture.started = true;
+	if (capture.ring_buffer) {
+		err = -pthread_create(&capture.reader, NULL, read_ring, NULL);
+		if (err) {
+			close(capture.ring_input);
+			capture.ring_input = -1;
+			goto fail;
+		}
+		capture.reader_started = true;
+	}
 	if (notify_ready) {
 		close(ready_pipe[1]);
 		ready_pipe[1] = -1;
@@ -1209,8 +1408,16 @@ const char *trace_capture_network_path(void)
 
 void trace_capture_stop(void)
 {
-	if (!capture.started || capture.stop_requested)
+	if (!capture.started || capture.stop_requested || capture.child_reaped)
 		return;
+	/* A file-size limit can end Perfetto with status 0 while the network
+	 * collector is still running. Do not publish it as a complete trace. */
+	if (capture.startup_complete &&
+	    waitpid(capture.perfetto_pid, &capture.child_status, WNOHANG) ==
+		    capture.perfetto_pid) {
+		capture.child_reaped = true;
+		return;
+	}
 	if (capture.ring_buffer) {
 		struct timespec boottime, monotonic;
 		if (!clock_gettime(CLOCK_BOOTTIME, &boottime) &&
@@ -1251,6 +1458,11 @@ int trace_capture_finish(void)
 		pr_err("system Perfetto exited unsuccessfully (status %d)\n", status);
 		goto out;
 	}
+	if (!capture.stop_requested) {
+		err = -EPIPE;
+		pr_err("system Perfetto exited before capture completed\n");
+		goto out;
+	}
 	if (capture.ring_buffer) {
 		struct timespec boottime, monotonic;
 		u64 window_ns = (u64)capture.window_s * 1000000000ULL;
@@ -1279,6 +1491,9 @@ int trace_capture_finish(void)
 		else
 			monotonic_cutoff_ns = 0;
 	}
+	err = finish_ring(boottime_cutoff_ns, monotonic_cutoff_ns);
+	if (err)
+		goto out;
 	err = file_nonempty(capture.system_trace);
 	if (err) {
 		pr_err("system Perfetto trace is missing or empty: %s (%s)\n",
@@ -1292,7 +1507,7 @@ int trace_capture_finish(void)
 			goto out;
 		}
 	}
-	err = merge_traces(boottime_cutoff_ns, monotonic_cutoff_ns);
+	err = merge_traces();
 	if (err) {
 		pr_err("failed to create trace %s: %s\n",
 		       capture.output, strerror(-err));
@@ -1302,6 +1517,7 @@ int trace_capture_finish(void)
 		capture.output);
 
 out:
+	finish_ring(0, 0);
 	oplus_sched_assist_restore();
 	cleanup_temporary(err != 0);
 	return err;
@@ -1315,6 +1531,7 @@ void trace_capture_abort(void)
 		stop_perfetto(&status);
 		capture.started = false;
 	}
+	finish_ring(0, 0);
 	oplus_sched_assist_restore();
 	cleanup_temporary(true);
 }

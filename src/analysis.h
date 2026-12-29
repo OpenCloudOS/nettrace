@@ -52,6 +52,7 @@ typedef struct {
 	analy_ctx_t *ctx;
 	fake_analy_ctx_t *fake_ctx;
 	event_t *event;
+	u32 event_size;
 	/* the first rule matched */
 	rule_t *rule;
 	/* info used in analysis entry log */
@@ -75,6 +76,7 @@ typedef struct {
 typedef struct {
 	struct list_head list;
 	u16 cpu;
+	u32 size;
 	u8 data[0];
 } data_list_t;
 
@@ -251,6 +253,7 @@ static inline analy_entry_t *analy_entry_alloc(void *data, u32 size)
 
 	memcpy(event, data, copy_size);
 	entry->event = event;
+	entry->event_size = copy_size;
 	return entry;
 }
 

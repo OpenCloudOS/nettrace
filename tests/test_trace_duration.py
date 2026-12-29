@@ -48,11 +48,13 @@ pending.owner_pending=0;
 poll_handler_wrap(NULL,0,&pending,sizeof(pending));
 printf("%u %u ",exported,printed);
 stopped = true;
+poll_handler_wrap(NULL,0,&pending,sizeof(pending));
+printf("%u %u ",exported,printed);
 capture_async = true;
 poll_handler_wrap(NULL,0,&pending,sizeof(pending));
 printf("%u %u %u",exported,printed,startup_samples);
 ''')
-        self.assertEqual(result, ["1", "0", "2", "0", "3", "1", "4", "1", "1"])
+        self.assertEqual(result, ["1", "0", "2", "0", "3", "1", "4", "1", "5", "1", "1"])
 
     def test_ready_is_emitted_only_after_buffer_creation_and_before_poll(self):
         source = (helpers.ROOT / "src/trace.c").read_text()
@@ -151,17 +153,18 @@ printf("%d %d", trace_poll(), released);
 ''')
         self.assertEqual(result, ["buffer4096", "enable", "poll", "0",
                                   "buffer4096", "queue", "enable", "poll", "tick",
-                                  "disable", "consume", "system-stop", "cutoff", "drained", "0",
+                                  "disable", "cutoff", "system-stop", "consume", "drained", "0",
                                   "buffer4096", "queue", "enable", "poll",
-                                  "disable", "consume", "system-stop", "cutoff", "drained", "-5",
+                                  "disable", "cutoff", "system-stop", "consume", "drained", "-5",
                                   "buffer4096", "queue", str(-errno.EAGAIN),
                                   "buffer4096", "buffer2048", "buffer1024", "queue", "enable",
-                                  "poll", "tick", "disable", "consume", "system-stop", "cutoff",
+                                  "poll", "tick", "disable", "cutoff", "system-stop", "consume",
                                   "drained", "0",
                                   "buffer4096", str(-errno.ENOMEM),
                                   "buffer4096", str(-errno.ENOMEM),
                                   "buffer4096", "buffer2048", "buffer1024", "buffer512",
-                                  "buffer256", "buffer128", "buffer64", "enable", "poll", "0",
+                                  "buffer256", "buffer128", "buffer64", "enable", "poll",
+                                  "disable", "cutoff", "consume", "0",
                                   "buffer4096", "buffer2048", "buffer1024", "buffer512",
                                   "buffer256", "buffer128", "buffer64", str(-errno.ENOMEM),
                                   "buffer4096", str(-errno.EPERM), str(-errno.ENOENT),

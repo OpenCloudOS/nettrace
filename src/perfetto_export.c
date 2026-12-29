@@ -18,6 +18,7 @@
 #include "analysis.h"
 #include "dropreason.h"
 #include "perfetto_export.h"
+#include "perfetto_trim.h"
 #include "rx_context.h"
 
 #ifndef CLOCK_BOOTTIME
@@ -26,6 +27,7 @@
 
 #define PERFETTO_SCHEMA "anettrace.perfetto.v1"
 #define CLOCK_SNAPSHOT_INTERVAL_NS (5ULL * 1000 * 1000 * 1000)
+#define CPU_FREQ_INTERVAL_NS 500000000ULL
 #define UDP_FLOW_IDLE_NS (30ULL * 1000 * 1000 * 1000)
 #define NATIVE_PACKET_SEQUENCE_ID 0xa11e7001U
 #define NATIVE_RING_MAX_BYTES (64ULL * 1024 * 1024)
@@ -48,6 +50,9 @@ static u64 lost_events;
 static u64 queue_lost_events;
 static u64 capture_end_ns;
 static u64 last_clock_snapshot_ns;
+static u64 last_cpu_freq_ns;
+static long cpu_freq_count;
+static bool cpu_freq_warned;
 static bool native_sequence_started;
 static bool native_failed;
 
@@ -143,6 +148,7 @@ struct native_packet_queue {
 	struct native_packet *head;
 	struct native_packet *tail;
 	size_t bytes;
+	struct perfetto_window spill;
 };
 
 /* Delay only packet events, in arrival order, to learn RX ownership from
@@ -332,6 +338,7 @@ static void native_packet_queue_free(struct native_packet_queue *queue)
 		free(packet);
 		packet = next;
 	}
+	perfetto_window_close(&queue->spill);
 	memset(queue, 0, sizeof(*queue));
 }
 
@@ -363,10 +370,19 @@ static bool native_packet_queue_append(struct native_packet_queue *queue,
 	return true;
 }
 
-static bool native_packet_queue_write(const struct native_packet_queue *queue)
+static bool native_packet_queue_write(struct native_packet_queue *queue)
 {
 	const struct native_packet *packet;
 
+	if (queue->spill.start_ns) {
+		u64 cutoff = native_ring_latest_ns > native_ring_window_ns ?
+			     native_ring_latest_ns - native_ring_window_ns : 0;
+
+		if (fflush(native_file) ||
+		    perfetto_window_save(&queue->spill, fileno(native_file), 0, cutoff) ||
+		    fseeko(native_file, 0, SEEK_END))
+			return false;
+	}
 	for (packet = queue->head; packet; packet = packet->next)
 		if (fwrite(packet->data, 1, packet->size, native_file) !=
 		    packet->size)
@@ -384,8 +400,15 @@ static void native_ring_evict(void)
 		native_ring_packets.bytes > NATIVE_RING_MAX_BYTES)) {
 		struct native_packet *packet = native_ring_packets.head;
 
-		if (native_ring_packets.bytes > NATIVE_RING_MAX_BYTES)
+		/* Evict expired packets, but spill in-window packets in arrival
+		 * order rather than shortening the requested window at 64 MiB. */
+		if (packet->timestamp_ns >= cutoff &&
+		    perfetto_window_write(&native_ring_packets.spill,
+					  native_ring_latest_ns,
+					  packet->data, packet->size)) {
 			native_ring_capacity_truncated = true;
+			native_failed = true;
+		}
 		native_ring_packets.head = packet->next;
 		if (!native_ring_packets.head)
 			native_ring_packets.tail = NULL;
@@ -2953,6 +2976,52 @@ static void write_clock_snapshot(void)
 	last_clock_snapshot_ns = monotonic_ns;
 }
 
+/* A standalone JSONL capture has no system Perfetto producer. Keep the
+ * sysfs samples separate from packet events, including on quiet links. */
+static void sample_cpu_frequency(u64 now)
+{
+	char path[128];
+	unsigned int *khz;
+	bool any = false;
+	long cpu;
+
+	if (!export_file || !cpu_freq_count || !now ||
+	    (last_cpu_freq_ns && now < last_cpu_freq_ns + CPU_FREQ_INTERVAL_NS))
+		return;
+	last_cpu_freq_ns = now;
+	khz = calloc(cpu_freq_count, sizeof(*khz));
+	if (!khz) {
+		native_failed = true;
+		return;
+	}
+	for (cpu = 0; cpu < cpu_freq_count; cpu++) {
+		FILE *file;
+
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_cur_freq", cpu);
+		file = fopen(path, "re");
+		if (file && fscanf(file, "%u", &khz[cpu]) == 1 && khz[cpu]) {
+			any = true;
+		} else {
+			/* Same convention as Perfetto's SysStats. Never shift CPU IDs
+			 * or throw away the samples of the other cores. */
+			khz[cpu] = 0;
+			if (!cpu_freq_warned)
+				pr_warn("CPU frequency unavailable at %s, zero denotes an unavailable sample\n", path);
+			cpu_freq_warned = true;
+		}
+		if (file)
+			fclose(file);
+	}
+	if (any) {
+		fprintf(export_file, "{\"schema\":\"%s\",\"type\":\"cpu_frequency\","
+			"\"ts_ns\":%llu,\"cpufreq_khz\":[", PERFETTO_SCHEMA, now);
+		for (cpu = 0; cpu < cpu_freq_count; cpu++)
+			fprintf(export_file, "%s%u", cpu ? "," : "", khz[cpu]);
+		fputs("]}\n", export_file);
+	}
+	free(khz);
+}
+
 static void write_clock_snapshot_if_due(void)
 {
 	struct timespec monotonic;
@@ -2979,6 +3048,9 @@ static void export_state_start(void)
 	queue_lost_events = 0;
 	capture_end_ns = 0;
 	last_clock_snapshot_ns = 0;
+	last_cpu_freq_ns = 0;
+	cpu_freq_count = 0;
+	cpu_freq_warned = false;
 	native_sequence_started = false;
 	native_failed = false;
 	native_packet_overview_reset();
@@ -3036,6 +3108,14 @@ int perfetto_export_open(const char *path)
 	}
 	setvbuf(export_file, NULL, _IOLBF, 0);
 	write_clock_snapshot();
+	if (!getenv("ANETTRACE_SYSTEM_CPU_FREQ")) {
+		cpu_freq_count = sysconf(_SC_NPROCESSORS_CONF);
+		if (cpu_freq_count <= 0) {
+			pr_warn("CPU frequency sampling unavailable for %ld CPUs\n", cpu_freq_count);
+			cpu_freq_count = 0;
+		}
+		sample_cpu_frequency(last_clock_snapshot_ns);
+	}
 	return 0;
 }
 
@@ -3064,6 +3144,17 @@ static int perfetto_export_native_open_internal(const char *path,
 		return -err;
 	}
 	setvbuf(native_file, native_file_buffer, _IOFBF, sizeof(native_file_buffer));
+	if (window_s) {
+		int err = perfetto_window_open(&native_ring_packets.spill, path,
+					       native_ring_window_ns);
+
+		if (err) {
+			pr_err("failed to prepare network ring window: %s\n", strerror(-err));
+			fclose(native_file);
+			native_file = NULL;
+			return err;
+		}
+	}
 	native_emit_interned_data();
 	write_clock_snapshot();
 	return 0;
@@ -4042,6 +4133,7 @@ void perfetto_export_tick(void)
 	if (export_file || native_file)
 		write_clock_snapshot_if_due();
 	if (now) {
+		sample_cpu_frequency(now);
 		native_packet_overview_flush(now, false);
 		for (i = 0; i < flow_count; i++)
 			if (flows[i].active &&
@@ -4135,13 +4227,30 @@ void perfetto_export_close(u64 event_count)
 				     "anettrace.connect", track->object, true);
 			track->active = false;
 		}
-		if (native_ring_window_ns)
+		if (native_ring_window_ns) {
+			u64 window_ns = native_ring_window_ns;
+			off_t start, end;
+
+			if (end_ts > native_ring_latest_ns)
+				native_ring_latest_ns = end_ts;
+			native_ring_prune_all();
+			if (!native_packet_queue_write(&native_persistent_packets))
+				native_failed = true;
+			start = ftello(native_file);
+			if (!native_packet_queue_write(&native_ring_packets))
+				native_failed = true;
+			end = ftello(native_file);
+			if (start < 0 || end < start)
+				native_failed = true;
+			/* Append the final metadata directly, after both storage tiers. */
+			native_ring_window_ns = 0;
 			native_export_meta(end_ts, "ring_buffer", -1,
-				native_ring_window_ns / 1000000000ULL,
-				"window_seconds", native_ring_packets.bytes,
+				window_ns / 1000000000ULL,
+				"window_seconds", end - start,
 				"retained_bytes",
 				native_ring_capacity_truncated,
 				"capacity_truncated");
+		}
 		native_export_meta(end_ts, "trace_end", -1, event_count,
 				   "event_count", exported_events,
 				   "exported_events", lost_events,
@@ -4157,9 +4266,13 @@ void perfetto_export_close(u64 event_count)
 			"\"lost_events\":%llu,\"queue_lost_events\":%llu}\n",
 			PERFETTO_SCHEMA, end_ts, event_count, exported_events,
 			lost_events, queue_lost_events);
-		if (fclose(export_file))
+		if (ferror(export_file))
+			native_failed = true;
+		if (fclose(export_file)) {
+			native_failed = true;
 			pr_warn("failed to close Perfetto event file: %s\n",
 				strerror(errno));
+		}
 		export_file = NULL;
 	}
 	if (lost_events) {
@@ -4173,19 +4286,11 @@ void perfetto_export_close(u64 event_count)
 			pr_warn("increase --perf-buffer-pages to absorb kernel buffer bursts\n");
 	}
 	if (native_file) {
-		if (native_ring_window_ns)
-			native_ring_prune_all();
-		if (native_ring_window_ns &&
-		    (!native_packet_queue_write(&native_persistent_packets) ||
-		     !native_packet_queue_write(&native_ring_packets)))
-			native_failed = true;
 		if (fclose(native_file))
 			native_failed = true;
 		native_file = NULL;
 		if (native_ring_capacity_truncated)
-			pr_warn("Anettrace ring buffer exceeded %llu MiB; the retained network window is shorter than requested\n",
-				(unsigned long long)(NATIVE_RING_MAX_BYTES /
-						     (1024 * 1024)));
+			pr_warn("failed to write the complete Anettrace ring window\n");
 	}
 	native_packet_queue_free(&native_persistent_packets);
 	native_packet_queue_free(&native_ring_packets);
@@ -4214,4 +4319,9 @@ void perfetto_export_close(u64 event_count)
 bool perfetto_export_failed(void)
 {
 	return native_failed;
+}
+
+bool perfetto_export_lost_events(void)
+{
+	return lost_events != 0;
 }

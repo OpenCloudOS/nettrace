@@ -134,6 +134,7 @@ static analy_entry_t *analy_entry_from_dlist(data_list_t *dlist)
 
 	entry->status |= ANALY_ENTRY_DLIST;
 	entry->event = (void *)dlist->data;
+	entry->event_size = dlist->size;
 	entry->cpu = dlist->cpu;
 	return entry;
 }
@@ -490,6 +491,7 @@ void do_async_poll(int cpu, void *data, u32 size, async_cb cb)
 	memcpy(dlist->data, data, size);
 	INIT_LIST_HEAD(&dlist->list);
 	dlist->cpu = cpu;
+	dlist->size = size;
 
 	pthread_mutex_lock(&mutex);
 	/* insert the dlist to async_list in time order */
@@ -670,6 +672,7 @@ static void basic_async_poll_cb(data_list_t *dlist)
 {
 	analy_entry_t entry = {
 		.event = (void *)dlist->data,
+		.event_size = dlist->size,
 		.cpu = dlist->cpu,
 	};
 
@@ -681,7 +684,8 @@ void basic_poll_handler(void *ctx, int cpu, void *data, u32 size)
 {
 	analy_entry_t entry = {
 		.event = data,
-		.cpu = cpu
+		.event_size = size,
+		.cpu = cpu,
 	};
 	entry_basic_poll(&entry);
 }
@@ -793,6 +797,7 @@ void latency_poll_handler(void *ctx, int cpu, void *data, u32 size)
 {
 	analy_entry_t entry = {
 		.event = data,
+		.event_size = size,
 		.cpu = cpu,
 	};
 	static char info[1024];
@@ -996,7 +1001,6 @@ const char *hook_names[][8] = {
 	},
 	[NFPROTO_NUMPROTO] = {},
 };
-const char **inet_hook_names = hook_names[NFPROTO_IPV4];
 const char *pf_names[] = {
 	[NFPROTO_INET]		= "inet",
 	[NFPROTO_IPV4]		= "ipv4",
@@ -1050,17 +1054,28 @@ DEFINE_ANALYZER_EXIT_FUNC_DEFAULT(nf)
 
 DEFINE_ANALYZER_ENTRY(iptable, TRACE_MODE_ALL_MASK)
 {
-	define_pure_event(nf_event_t, event, e->event);
-	char *msg = malloc(1024);
-	const char *chain;
+	const char *chain = "unknown";
+	int chain_len = -1;
+	char *msg;
 
-	msg[0] = '\0';
-	if (event->chain[0] != '\0')
+	/* A generic probe has no table/chain extension. Keep the packet itself. */
+	if (e->event_size < (trace_ctx.detail ? sizeof(detail_nf_event_t) : sizeof(nf_event_t)))
+		return RESULT_CONT;
+	define_pure_event(nf_event_t, event, e->event);
+	const char *const *inet_hook_names = hook_names[NFPROTO_IPV4];
+
+	if (event->chain[0] != '\0') {
 		chain = event->chain;
-	else
+		chain_len = sizeof(event->chain);
+	} else if (event->hook < ARRAY_SIZE(hook_names[NFPROTO_IPV4]) &&
+		   inet_hook_names[event->hook]) {
 		chain = inet_hook_names[event->hook];
-	sprintf(msg, PFMT_EMPH_STR(" *iptables table:%s, chain:%s*"),
-		event->table, chain);
+	}
+	msg = malloc(128);
+	if (!msg)
+		return RESULT_CONT;
+	snprintf(msg, 128, PFMT_EMPH_STR(" *iptables table:%.*s, chain:%.*s*"),
+		 (int)sizeof(event->table), event->table, chain_len, chain);
 	entry_set_msg(e, msg);
 
 	return RESULT_CONT;

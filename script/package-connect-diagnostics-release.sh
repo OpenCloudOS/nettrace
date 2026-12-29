@@ -41,6 +41,7 @@ mkdir -p "$host_root/docs" "$host_root/schemas" \
 cp "$root/VERSION" "$root/README.md" "$root/LICENSE" "$host_root/"
 printf '%s\n' "$source_commit" > "$host_root/SOURCE_COMMIT"
 cp "$root/docs/connect-diagnostics.md" "$host_root/docs/"
+cp "$root/docs/capture-buffers.md" "$host_root/docs/"
 cp "$root/docs/hook-startup-baseline.md" "$host_root/docs/"
 cp "$root/tests/android/socket_chain_workload.c" "$host_root/tests/android/"
 cp "$root/docs/network-performance-report.md" "$host_root/docs/"

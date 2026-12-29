@@ -1120,6 +1120,13 @@ class PerfettoExporter:
             record_type = record.get("type")
             if record_type == "clock_snapshot":
                 continue
+            if record_type == "cpu_frequency":
+                # Match linux.sys_stats. The index in cpufreq_khz is the CPU ID.
+                packet = self.builder.add_packet()
+                packet.timestamp = int(record["ts_ns"])
+                packet.timestamp_clock_id = CLOCK_MONOTONIC
+                packet.sys_stats.cpufreq_khz.extend(record["cpufreq_khz"])
+                continue
             if self.trace_tags and record_type not in (
                 "socket_create", "packet_event", "packet_io_link", "network_syscall",
                 "lost_events", "trace_end", "rx_context", "probe_status",

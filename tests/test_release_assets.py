@@ -99,6 +99,7 @@ class ReleaseAssetTest(unittest.TestCase):
                 f"{prefix}/LICENSE",
                 f"{prefix}/docs/connect-diagnostics.md",
                 f"{prefix}/docs/hook-startup-baseline.md",
+                f"{prefix}/docs/capture-buffers.md",
                 f"{prefix}/tools/benchmark_android_startup.py",
                 f"{prefix}/tests/android/socket_chain_workload.c",
                 f"{prefix}/docs/network-performance-report.md",

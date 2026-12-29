@@ -3,6 +3,43 @@
 `lost_events` 表示采集记录丢失，不能据此判断网络丢包。BPF 在各 CPU 的
 perf 环形缓冲区中写入事件，用户态消费不足时缓冲区会满。
 
+## 长时间采集与窗口保存
+
+从 v0.10.0 起，设备端 `oplus`、`ui`、`sched`、`full` 和主机端所有系统配置均每秒将 Perfetto 数据写入文件。
+联合采集和 `--system-trace-only` 共用这套策略。系统缓冲容量只用于吸收短时积压。所有内置配置都将进程统计与高频 ftrace 事件分开缓冲。
+`--trace-tags`、`--trace-detail` 和 `--socket-overview` 不改变系统写盘策略。主机 `none` 不启动系统 Perfetto 会话。
+
+### CPU 频点
+
+所有内置系统配置都订阅 `power/cpu_frequency`，并通过 `linux.sys_stats` 每 500 毫秒采样一次各核频率，让长时间没有变频的核心也有记录。联合、仅系统和滚动采集共用这些设置。自定义配置会在已有的 `ftrace_config` 中补上变频事件，未指定 `cpufreq_period_ms` 时补上采样。显式设置的采样周期保持不变。
+
+独立 `--perfetto-events` 和主机 `--profile none` 从各核的 `scaling_cur_freq` 读取快照，目标间隔为 500 毫秒。使用随版本发布的转换工具将 JSONL 中的 `cpu_frequency` 记录转为标准 `cpufreq` 轨道。采样无法还原两次读数间的全部变化，需要逐次变频事件时请启用系统采集。离线或不可读取的核心以 0 标记，全部不可读时独立导出会提示警告并跳过该次快照。
+
+在 Perfetto 中可按核核对采样数和频率范围。下列数值的单位为 kHz。
+
+```sql
+SELECT t.cpu, count(*) AS samples, min(c.value) AS min_khz, max(c.value) AS max_khz
+FROM counter c JOIN cpu_counter_track t ON t.id = c.track_id
+WHERE t.name = 'cpufreq' AND c.value > 0 GROUP BY t.cpu ORDER BY t.cpu;
+```
+
+### 写盘及窗口设置
+
+- 定时采集需要为原始文件和合并结果同时留出空间。例如系统数据每秒 15 MiB 时，120 秒约产生 1.76 GiB，合并时应预留至少两份空间，另计网络数据和余量。
+- `--ring-buffer --duration N` 持续采集至中断，保存最近 N 秒的事件及解释它们所需的时钟、配置和进程表。系统事件使用两个交替复用的临时文件，停止时按时间戳裁剪。为保留中途启动的进程和线程归属，进程表及其更新单独保留，元数据大小随采集期间的更新量增长。网络窗口在 64 MiB 内存不足时也会暂存到磁盘。临时文件与输出位于同一文件系统，空间需求还取决于窗口长度和事件速率。
+- `--perfetto-config` 缺省开启持续写盘，考虑到自定义缓冲区可能较小，默认每 250 毫秒写盘一次。检测到 Perfetto v54 或更高版本时，默认在写盘前刷新数据源（`write_flush_mode: WRITE_FLUSH_ENABLED`），避免低频进程采样在共享小缓冲区中被覆盖。保留显式的写盘、刷新、文件大小和路径设置。关闭写盘、设置过长的周期或使用过小的共享缓冲区仍可能导致覆盖。自定义滚动配置须关闭 `compact_sched` 和压缩，裁剪器遇到不支持的格式会报错。
+
+设备端发现 Perfetto 提前退出、文件截断、缓冲覆盖、刷新失败、写入端丢包、包序列中断、ftrace 解析异常或本次采集新增的内核溢出时返回失败，按日志路径检查原始文件。
+设备和主机在合并时逐包检查同一序列的 `previous_packet_dropped`，即使最后一次统计快照没有记录到覆盖也能发现中途丢失。兼容旧版数据源的首包标记。
+若设备明确报告无法开启请求的 `sched/sched_switch`，采集失败。其他设备不支持的事件会触发警告，具体项目可在 Perfetto 的 `metadata` 表查询 `ftrace_setup_errors`。
+网络导出发生已知丢失时仍会完成收尾并返回非零状态，文件中保留丢失计数。主机合并的 `merge-integrity.json` 记录覆盖字节、丢失块和导入错误。
+部分 Oplus 内核输出缺少数值的 `oplus_adfr_display_id`。只有所有导入错误均与这类原始记录计数一致且源文件复核通过时，工具保留原始记录并单独告警，不补造数值。
+
+设备端成品和主机合并文件把 Perfetto 的读取完成通知放在数据之后，保留各包内容、时间戳和通知顺序，避免导入时提前丢弃晚到的帧记录。打开大文件时，全量排序会占用额外内存。
+主机原始 `system.pftrace` 保持设备写入的顺序，单独分析它时请给 Trace Processor 加 `--full-sort`。
+`--skip-convert` 保留 JSONL 和原始系统文件。已安装 Python 的 `perfetto==0.57.2` 时会逐包检查，结果记入清单的 `packet_stream_checked`。搭配 `--trace-processor` 还会检查系统覆盖和导入错误，缺少校验条件时会提示。
+没有上报丢失不等于所有探针、过滤范围和硬件路径均有覆盖。
+
 ## 扩大缓冲区的代价
 
 perf 数据区内存约为 `CPU 缓冲区数量 × 页数 × 系统页大小`，每个 CPU 另有一页元数据。

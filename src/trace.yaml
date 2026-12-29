@@ -188,7 +188,7 @@ children:
       analyzer: iptable
       monitor: 1
       skb: 1
-      custom: 
+      custom: true
       target: ipt_do_table
       rules:
       - exp: eq 0

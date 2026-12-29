@@ -55,7 +55,7 @@ cmp "$asset_dir/$android_binary" "$staging_root/$android_member"
 host_prefix="anettrace-${version}-host-tools"
 host_members="$(tar -tjf "$asset_dir/$host_archive")"
 for member in \
-	VERSION SOURCE_COMMIT README.md LICENSE docs/connect-diagnostics.md \
+	VERSION SOURCE_COMMIT README.md LICENSE docs/connect-diagnostics.md docs/capture-buffers.md \
 	docs/hook-startup-baseline.md tools/benchmark_android_startup.py \
 	tests/android/socket_chain_workload.c \
 	docs/network-performance-report.md schemas/network-performance-v1.schema.json \

@@ -24,6 +24,18 @@ SPEC.loader.exec_module(MODULE)
 
 
 class PerfettoConverterTest(unittest.TestCase):
+    def test_standalone_cpu_frequencies_survive_all_network_modes(self) -> None:
+        clock = self.chain_records()[0]
+        sample = dict(type="cpu_frequency", ts_ns=1_000_001_000,
+                      cpufreq_khz=[500000, 1200000, 2100000])
+        for options in ({}, {"trace_tags": True}, {"trace_detail": True}):
+            with self.subTest(options=options):
+                trace = Trace.FromString(MODULE.PerfettoExporter([clock, sample], **options).serialize())
+                packet, = [p for p in trace.packet if p.HasField("sys_stats")]
+                self.assertEqual(packet.timestamp_clock_id, MODULE.CLOCK_MONOTONIC)
+                self.assertEqual(packet.timestamp, sample["ts_ns"])
+                self.assertEqual(list(packet.sys_stats.cpufreq_khz), sample["cpufreq_khz"])
+
     def test_trace_tags_keeps_packet_details_and_socket_creation_without_arrows(self) -> None:
         records = self.chain_records()
         records[0]["trace_tags"] = True

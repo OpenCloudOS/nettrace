@@ -39,7 +39,8 @@ typedef uint64_t __u64;
 #define TRACE_CFREE 1
 #define TRACE_HAS_ANALYZER(t,a) 0
 #define NATIVE_PACKET_SEQUENCE_ID 0xa11e7001U
-#define NATIVE_RING_MAX_BYTES (64ULL * 1024 * 1024)
+#include "src/perfetto_trim.h"
+#define NATIVE_RING_MAX_BYTES 128
 /* Small bounds force pressure/collision behavior through the production logic. */
 #define NATIVE_OVERVIEW_WINDOW_NS 1000000000ULL
 #define NATIVE_OVERVIEW_MAX_EVENTS 4
@@ -201,6 +202,7 @@ int main(int argc,char **argv) {
         emit(p,"later_known");
     } else if (!strcmp(argv[2],"ring")) {
         native_ring_window_ns=NATIVE_OVERVIEW_WINDOW_NS;
+        assert(!perfetto_window_open(&native_ring_packets.spill,argv[1],native_ring_window_ns));
         emit(sample(1,base,PACKET_DIRECTION_TX,90),"expired_ring");
         emit(sample(2,base+2000000000ULL,PACKET_DIRECTION_TX,90),"retained_ring");
     } else return 2;
@@ -211,8 +213,11 @@ int main(int argc,char **argv) {
         native_overview_capacity_flushes);
     if (native_ring_window_ns) {
         native_ring_prune_all();
+        assert(native_ring_packets.spill.start_ns && !native_ring_capacity_truncated);
         assert(native_packet_queue_write(&native_persistent_packets));
         assert(native_packet_queue_write(&native_ring_packets));
+        native_packet_queue_free(&native_ring_packets);
+        native_packet_queue_free(&native_persistent_packets);
     }
     assert(!native_failed); fclose(native_file);
     native_packet_overview_reset();
@@ -224,7 +229,8 @@ int main(int argc,char **argv) {
         cls.binary = cls.base / "overview"
         result = subprocess.run([
             "cc", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
-            "-Wno-unused-variable", "-I", str(ROOT), str(cfile), "-o", str(cls.binary),
+            "-Wno-unused-variable", "-I", str(ROOT), str(cfile),
+            str(ROOT / "src/perfetto_trim.c"), "-o", str(cls.binary),
         ], capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stderr)

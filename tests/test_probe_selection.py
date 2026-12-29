@@ -1,5 +1,9 @@
 """Resolve actual trace selections without silently choosing duplicate symbols."""
 import errno
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from tests import test_flow_identity as helpers
@@ -10,6 +14,57 @@ ROOT = helpers.ROOT
 
 class ProbeSelectionTests(unittest.TestCase):
     run_source = helpers.FlowIdentityTests.run_source
+
+    def test_iptables_requires_the_extended_probe_in_both_backends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = ROOT / 'src'
+            Path(tmp, 'trace.yaml').write_bytes((src / 'trace.yaml').read_bytes())
+            Path(tmp, 'btf.raw').write_text('\n')
+
+            def generate(*args):
+                return subprocess.run([sys.executable, str(src / 'gen_trace.py'), *args],
+                                      cwd=tmp, capture_output=True, text=True, check=True).stdout
+
+            groups, probes = generate(), generate('probe')
+            for name in ('ipt_do_table', 'ipt_do_table_legacy'):
+                with self.subTest(name=name):
+                    self.assertIn(f'FNC({name})', probes)
+                    trace = groups.split(f'trace_t trace_{name} = {{', 1)[1].split('};', 1)[0]
+                    self.assertIn('.custom = true,', trace)
+
+    def test_iptables_output_checks_payload_hook_and_fixed_width_names(self):
+        source = (ROOT / 'src/analysis.c').read_text()
+        handler = source[source.index('DEFINE_ANALYZER_ENTRY(iptable,'):
+                         source.index('DEFINE_ANALYZER_EXIT_FUNC_DEFAULT(iptable)')]
+        code = r'''
+typedef struct { char table[8], chain[8]; u8 hook, pf; } nf_event_t;
+typedef nf_event_t detail_nf_event_t;
+typedef struct { nf_event_t *event; u32 event_size; char *msg; } entry_t;
+static struct { bool detail; } trace_ctx;
+#define NFPROTO_IPV4 0
+static const char *hook_names[1][8] = {{"PRE_ROUTING", "INPUT"}};
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define PFMT_EMPH_STR(s) s
+#define RESULT_CONT 0
+#define define_pure_event(t,n,d) t *n = (d)
+#define DEFINE_ANALYZER_ENTRY(name,mode) static int run(entry_t *e)
+#define entry_set_msg(e,m) ((e)->msg=(m))
+''' + handler
+        result = self.run_source(code, r'''
+nf_event_t nf={.table="filter",.hook=0};
+entry_t e={.event=&nf};
+run(&e);
+printf("%d ",e.msg==NULL);
+e.event_size=sizeof(nf);
+run(&e);printf("%d ",strstr(e.msg,"PRE_ROUTING")!=NULL);free(e.msg);
+nf.hook=219;
+run(&e);printf("%d ",strstr(e.msg,"unknown")!=NULL);free(e.msg);
+nf.hook=7;
+run(&e);printf("%d ",strstr(e.msg,"unknown")!=NULL);free(e.msg);
+memcpy(nf.table,"abcdefgh",8);memcpy(nf.chain,"12345678",8);
+run(&e);printf("%d",strstr(e.msg,"table:abcdefgh, chain:12345678*")!=NULL);free(e.msg);
+''')
+        self.assertEqual(result, ['1'] * 5)
 
     def helpers(self):
         source = (ROOT / 'src/trace.c').read_text()

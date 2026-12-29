@@ -14,6 +14,9 @@ FAKE_PERFETTO = r'''
 import os, re, signal, sys, time
 args = sys.argv[1:]
 legacy = os.environ.get("FAKE_LEGACY") == "1"
+if args == ["--version"]:
+    print("Perfetto v53.0" if legacy else "Perfetto v54.0 (N/A)")
+    sys.exit(0)
 if args == ["--help"]:
     with open(os.environ["PROBE_PID_LOG"], "w") as log:
         log.write(str(os.getpid()))
@@ -39,8 +42,12 @@ config = sys.stdin.read() if args[2] == "-" else open(args[2]).read()
 if "PERFETTO_TEST_ROOT" in os.environ:
     root = os.environ["PERFETTO_TEST_ROOT"]
     assert args[2].startswith(root + "/configs/")
-    assert args[4].startswith(root + "/traces/")
-    assert not os.path.exists(args[4]), "shell must not pre-create the trace"
+    if args[4] == "-":
+        assert "write_into_file: true" in config and "duration_ms:" not in config
+        assert not sys.stdout.seekable(), "Android ring capture must use a pipe"
+    else:
+        assert args[4].startswith(root + "/traces/")
+        assert not os.path.exists(args[4]), "shell must not pre-create the trace"
 if os.environ.get("FAKE_MODE") == "hang-before-output":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open(os.environ["PID_LOG"], "w") as log:
@@ -105,6 +112,25 @@ if os.environ.get("FAKE_MODE") == "fail":
     emit()
     time.sleep(0.4)
     sys.exit(7)
+if mode == "early-success":
+    emit()
+    time.sleep(0.4)
+    sys.exit(0)
+if mode in ("overwritten", "sequence-gap", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated", "setup-warning"):
+    def stats(phase, overrun):
+        # FtraceStats, cpu 0. Existing overruns predate this session.
+        return b"\x0a\x0b\x92\x02\x08\x08" + bytes([phase]) + b"\x12\x04\x08\x00\x18" + bytes([overrun])
+    trace.write({"overwritten": b"\x0a\x07\x9a\x02\x04\x0a\x02\x68\x01",
+                 "sequence-gap": b"\x0a\x02\x50\x01\x0a\x05\xd0\x02\x01\x50\x01",
+                 "lost-ftrace": b"\x0a\x04\x0a\x02\x18\x01",
+                 "bad-page": b"\x0a\x04\x0a\x02\x42\x00",
+                 "no-sched": b"\x0a\x17\x92\x02\x14\x3a\x12sched/sched_switch",
+                 "overrun": stats(1, 4) + stats(2, 5),
+                 "setup-warning": stats(1, 4) + stats(2, 4) + b"\x0a\x06\x92\x02\x03\x3a\x01x",
+                 "truncated": b"\x0a\x80"}[mode])
+    trace.flush()
+    while True:
+        time.sleep(1)
 if os.environ.get("FAKE_MODE") == "empty":
     time.sleep(0.4)
     sys.exit(0)
@@ -281,7 +307,7 @@ typedef unsigned long long u64;
         cls.perfetto_root = base / "perfetto-data"
         (cls.perfetto_root / "configs").mkdir(parents=True)
         (cls.perfetto_root / "traces").mkdir()
-        cmd = ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        cmd = ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-pthread",
                "-DANETTRACE_TEST_OPLUS_DEBUG_ENV",
                "-Dpoll=capture_test_poll", "-Dclock_gettime=capture_test_clock_gettime",
                "-Dfork=capture_test_fork", "-Dkill=capture_test_kill",
@@ -351,6 +377,9 @@ typedef unsigned long long u64;
             _, err = proc.communicate(timeout=8)
             self.assertEqual(proc.returncode, 0, err)
             self.assertNotIn("duration_ms:", self.log.read_text())
+            self.assertIn("write_into_file: true", self.log.read_text())
+            self.assertEqual(self.log.read_text().count("clear_period_ms: 5000"), 1)
+            self.assertIn("compact_sched { enabled: false }", self.log.read_text())
             self.assertGreater(self.output.stat().st_size, 0)
             self.assert_clean()
         finally:
@@ -360,6 +389,64 @@ typedef unsigned long long u64;
 
 
 class SystemOnlyCaptureTest(CaptureTestCase):
+    def test_setup_warning_and_preexisting_cpu_overruns_preserve_output(self):
+        self.env["FAKE_MODE"] = "setup-warning"
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"ftrace_setup_errors", result.stderr)
+        self.assertTrue(self.output.is_file())
+
+    def test_early_exit_loss_or_truncation_never_publishes_an_incomplete_trace(self):
+        for mode in ("early-success", "overwritten", "sequence-gap", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated"):
+            for combined in (False, True):
+                with self.subTest(mode=mode, combined=combined):
+                    self.output = self.base / f"{mode}-{combined}.pftrace"
+                    self.env["FAKE_MODE"] = mode
+                    if combined:
+                        self.env["COMBINED"] = "1"
+                    else:
+                        self.env.pop("COMBINED", None)
+                    result = self.run_capture()
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(self.output.exists())
+                    traces = list(self.base.glob("*.system.tmp"))
+                    if "PERFETTO_TEST_ROOT" in self.env:
+                        traces += list((self.perfetto_root / "traces").glob("*.pftrace"))
+                    self.assertEqual(len(traces), 1, result.stderr)
+                    self.assertGreater(traces[0].stat().st_size, 0)
+                    if combined:
+                        self.assertEqual(Path(str(self.output) + ".anettrace.tmp").read_bytes(), b"network")
+                    if mode in ("overwritten", "sequence-gap", "lost-ftrace", "bad-page", "overrun", "no-sched"):
+                        self.assertIn(b"trace is incomplete", result.stderr)
+                    self.assert_failed_cleanup(result.stderr)
+
+    def test_timed_profiles_stream_system_data_during_capture(self):
+        for profile in ("oplus", "ui", "sched", "full"):
+            for combined in (False, True):
+                with self.subTest(profile=profile, combined=combined):
+                    self.output = self.base / f"{profile}-{combined}.pftrace"
+                    self.env["CAPTURE_PROFILE"] = profile
+                    if combined:
+                        self.env["COMBINED"] = "1"
+                    else:
+                        self.env.pop("COMBINED", None)
+                    result = self.run_capture()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    config = self.log.read_text()
+                    self.assertEqual(config.count("write_into_file: true"), 1)
+                    self.assertEqual(config.count("file_write_period_ms: 1000\n"), 1)
+                    self.assertEqual(config.count("clear_period_ms: 5000"), 1)
+                    self.assertIn('name: "linux.process_stats" target_buffer: 1', config)
+                    self.assertEqual(config.count('ftrace_events: "power/cpu_frequency"'), 1)
+                    self.assertEqual(config.count('name: "linux.sys_stats"'), 1)
+                    self.assertIn('name: "linux.sys_stats" target_buffer: 1', config)
+                    self.assertEqual(config.count("cpufreq_period_ms: 500"), 1)
+                    self.assertNotIn("max_file_size_bytes", config)
+                    self.assertIn("compact_sched { enabled: true }", config)
+                    self.assertIn("duration_ms: 62000" if combined else "duration_ms: 32000", config)
+                    self.assertEqual(self.output.read_bytes().startswith(b"network\x0a"), combined)
+                    self.assert_clean()
+
     def test_slow_stop_keeps_writing_past_the_old_five_second_timeout(self):
         self.env["SLOW_STOP"] = "1"
         result = subprocess.run(self.command(), env=self.env,
@@ -493,7 +580,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         result = subprocess.run([str(self.combined_driver), *self.command()[1:]],
                                 env=self.env, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.output.read_bytes().endswith(b"network"))
+        self.assertTrue(self.output.read_bytes().startswith(b"network\x0a"))
         self.assert_clean()
 
     def test_network_preparation_overlaps_perfetto_startup(self):
@@ -502,7 +589,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         result = self.run_capture()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(prepared.read_text(), "prepared\n")
-        self.assertTrue(self.output.read_bytes().endswith(b"network"))
+        self.assertTrue(self.output.read_bytes().startswith(b"network\x0a"))
         self.assert_clean()
 
     def test_failed_network_preparation_reaps_unready_child(self):
@@ -529,10 +616,10 @@ class SystemOnlyCaptureTest(CaptureTestCase):
                         FAIL_NETWORK_PREPARE="1", NETWORK_PREPARED=str(self.base / "prepared"))
         result = self.run_capture(ring=True)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(b"never created its trace", result.stderr)
+        self.assertIn(b"no write progress", result.stderr)
         self.assertIn(b"sending SIGKILL", result.stderr)
         self.assertFalse(self.output.exists())
-        self.assert_clean()
+        self.assert_failed_cleanup(result.stderr)
 
     def test_slow_network_preparation_restarts_only_system_capture(self):
         prepared = self.base / "prepared"
@@ -548,7 +635,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid), 0)
         self.assertIn("duration_ms: 62000", self.log.read_text())
-        self.assertTrue(self.output.read_bytes().endswith(b"network"))
+        self.assertTrue(self.output.read_bytes().startswith(b"network\x0a"))
         self.assert_clean()
 
     def test_legacy_combined_capture(self):
@@ -557,7 +644,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         result = subprocess.run([str(self.combined_driver), *self.command()[1:]],
                                 env=self.env, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.output.read_bytes().endswith(b"network"))
+        self.assertTrue(self.output.read_bytes().startswith(b"network\x0a"))
         self.assert_clean()
 
     def test_duration_and_no_network(self):
@@ -577,6 +664,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("999999", self.log.read_text())
         self.assertIn("duration_ms: 32000", self.log.read_text())
+        self.assertIn("write_flush_mode: WRITE_FLUSH_ENABLED", self.log.read_text())
         self.assert_clean()
 
     def test_legacy_perfetto_without_notify_fd_captures(self):
@@ -594,6 +682,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         result = self.run_capture(custom=custom)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("999999", self.log.read_text())
+        self.assertNotIn("write_flush_mode", self.log.read_text())
         self.assertTrue(self.output.read_bytes().startswith(b"\x0a"))
         self.assert_clean()
 
@@ -663,7 +752,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
     def test_oplus_profile_restores_sched_assist_debug_node_on_abort(self):
         node = self.base / "debug_enabled"
         snapshot = self.base / "debug_snapshot"
-        node.write_text("0\n")
+        node.write_text("debug_enabled=0\n")
         self.env.update(
             CAPTURE_PROFILE="oplus",
             FAKE_MODE="fail",
@@ -680,7 +769,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
     def test_oplus_profile_preserves_already_enabled_sched_assist_node(self):
         node = self.base / "debug_enabled"
         snapshot = self.base / "debug_snapshot"
-        node.write_text("1\n")
+        node.write_text("debug_enabled=1\n")
         self.env.update(
             CAPTURE_PROFILE="oplus",
             ANETTRACE_OPLUS_DEBUG_PATH=str(node),
@@ -689,8 +778,8 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         )
         result = self.run_capture()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(snapshot.read_text(), "1\n")
-        self.assertEqual(node.read_text(), "1\n")
+        self.assertEqual(snapshot.read_text(), "debug_enabled=1\n")
+        self.assertEqual(node.read_text(), "debug_enabled=1\n")
         self.assert_clean()
 
     def test_oplus_profile_degrades_gracefully_when_node_missing_or_readonly(self):
