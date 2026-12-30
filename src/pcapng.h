@@ -31,8 +31,9 @@ void packet_index_close(struct packet_index *index);
 int pcap_read_header(FILE *input, struct pcap_header *header);
 int pcap_read_record(FILE *input, const struct pcap_header *header,
 		     struct pcap_record *record, void *bytes);
+uint64_t pcap_timestamp_ns(const struct pcap_header *header, const struct pcap_record *record);
 int pcapng_write(FILE *output, const struct pcap_header *header,
 		 struct perfetto_window *frames, const struct packet_index *index,
-		 uint64_t cutoff_ns, struct pcap_stats *stats);
+		 uint64_t end_ns, struct pcap_stats *stats);
 
 #endif

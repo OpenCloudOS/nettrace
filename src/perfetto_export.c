@@ -4210,16 +4210,19 @@ void perfetto_export_queue_lost(u64 count)
 
 void perfetto_export_mark_capture_end(void)
 {
-	struct timespec monotonic;
-	u64 now;
+	struct timespec monotonic, realtime;
+	u64 now, packet_end;
 
 	if (clock_gettime(CLOCK_MONOTONIC, &monotonic))
 		return;
 	now = timespec_to_ns(&monotonic);
+	/* pcap uses wall time. A suspend since the last clock snapshot can
+	 * invalidate its offset and cut valid packets off the end. */
+	packet_end = clock_gettime(CLOCK_REALTIME, &realtime) ? 0 : timespec_to_ns(&realtime);
 	pthread_mutex_lock(&export_lock);
 	capture_end_ns = now;
-	tcpdump_stop(now);
 	pthread_mutex_unlock(&export_lock);
+	tcpdump_stop(packet_end);
 }
 
 void perfetto_export_tick(void)

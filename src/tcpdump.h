@@ -27,7 +27,8 @@ int tcpdump_start(const char *trace_path, uint32_t window_s);
 void tcpdump_clock(uint64_t monotonic_ns, uint64_t realtime_ns);
 void tcpdump_observe(const struct packet_evidence *event);
 bool tcpdump_failed(void);
-void tcpdump_stop(uint64_t monotonic_ns);
+/* End of the pcap window in CLOCK_REALTIME. Zero interrupts immediately. */
+void tcpdump_stop(uint64_t realtime_ns);
 int tcpdump_finish(bool publish);
 
 #endif

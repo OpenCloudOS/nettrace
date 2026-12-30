@@ -42,6 +42,12 @@ int pcap_read_record(FILE *input, const struct pcap_header *header,
 	return 1;
 }
 
+uint64_t pcap_timestamp_ns(const struct pcap_header *header, const struct pcap_record *record)
+{
+	return (uint64_t)record->seconds * NS_PER_SEC +
+		(uint64_t)record->fraction * (header->magic == PCAP_NANO ? 1 : 1000);
+}
+
 static uint16_t be16_at(const uint8_t *p)
 {
 	return (uint16_t)p[0] << 8 | p[1];
@@ -384,8 +390,8 @@ static int write_packet(FILE *out, const struct pcap_record *record, const void 
 }
 
 static int convert(FILE *input, FILE *output, const struct pcap_header *header,
-		   const struct view *view, uint64_t cutoff_ns, struct pcap_stats *stats,
-		   void *bytes)
+		   const struct view *view, uint64_t cutoff_ns, uint64_t end_ns,
+		   struct pcap_stats *stats, void *bytes)
 {
 	struct pcap_record record;
 	int err;
@@ -393,14 +399,13 @@ static int convert(FILE *input, FILE *output, const struct pcap_header *header,
 	if (fseeko(input, 0, SEEK_SET))
 		return -errno;
 	while ((err = pcap_read_record(input, header, &record, bytes)) > 0) {
-		uint64_t ts = (uint64_t)record.seconds * NS_PER_SEC +
-			(uint64_t)record.fraction * (header->magic == PCAP_NANO ? 1 : 1000);
+		uint64_t ts = pcap_timestamp_ns(header, &record);
 		struct packet_key key = {};
 		struct match tx = {}, rx = {};
 		char sender[80], receiver[80], comment[192];
 		bool sent, received;
 
-		if (ts < cutoff_ns)
+		if (ts < cutoff_ns || ts > end_ns)
 			continue;
 		if (decode_key(header->network, bytes, record.captured, &key))
 			find_threads(view, &key, ts, &tx, &rx);
@@ -419,9 +424,10 @@ static int convert(FILE *input, FILE *output, const struct pcap_header *header,
 
 int pcapng_write(FILE *output, const struct pcap_header *header,
 		 struct perfetto_window *frames, const struct packet_index *index,
-		 uint64_t cutoff_ns, struct pcap_stats *stats)
+		 uint64_t end_ns, struct pcap_stats *stats)
 {
 	struct view view = { .heads = index->heads };
+	uint64_t cutoff_ns = end_ns > frames->span_ns ? end_ns - frames->span_ns : 0;
 	void *bytes = malloc(header->snaplen);
 	int err;
 
@@ -434,9 +440,11 @@ int pcapng_write(FILE *output, const struct pcap_header *header,
 	if (!err)
 		err = write_header(output, header);
 	if (!err)
-		err = convert(frames->previous, output, header, &view, cutoff_ns, stats, bytes);
+		err = convert(frames->previous, output, header, &view, cutoff_ns, end_ns,
+			      stats, bytes);
 	if (!err)
-		err = convert(frames->current, output, header, &view, cutoff_ns, stats, bytes);
+		err = convert(frames->current, output, header, &view, cutoff_ns, end_ns,
+			      stats, bytes);
 	for (int i = 0; i < 2; i++)
 		if (view.segment[i])
 			munmap((void *)view.segment[i], view.count[i] * sizeof(struct entry));

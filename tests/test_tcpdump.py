@@ -90,18 +90,28 @@ class TcpdumpTest(unittest.TestCase):
         fake = cls.bin_dir / "tcpdump"
         fake.write_text(f"#!{sys.executable}\n" + r'''
 import os, signal, sys, time
-assert sys.argv[1:] == ["-i", "any", "-nn", "-p", "-s", "0", "-B", "8192",
-                        "--immediate-mode", "-U", "-w", "-"]
+assert sys.argv[1:] == ["-i", "any", "-nn", "-p", "-s", "0", "-B", "262144", "-w", "-"]
 if os.getenv("FAIL"):
     sys.exit(2)
+fixture = open("fixture", "rb").read()
 def stop(sig, frame):
+    if os.getenv("FLUSH_ON_STOP"):
+        sys.stdout.buffer.write(fixture)
+        sys.stdout.buffer.flush()
     print(os.environ["COUNT"], "packets captured", file=sys.stderr)
     print(os.environ.get("DROPS", 0), "packets dropped by kernel", file=sys.stderr)
+    if os.getenv("IFDROPS"):
+        print(os.environ["IFDROPS"], "packets dropped by interface", file=sys.stderr)
     sys.exit(0)
 signal.signal(signal.SIGINT, stop)
-sys.stdout.buffer.write(open("fixture", "rb").read())
-sys.stdout.buffer.flush()
-print("tcpdump: listening on any, link-type LINUX_SLL2", file=sys.stderr, flush=True)
+if os.getenv("DELAY_BLOCK"):
+    print("tcpdump: listening on any, link-type LINUX_SLL2", file=sys.stderr, flush=True)
+    time.sleep(1)
+if not os.getenv("FLUSH_ON_STOP"):
+    sys.stdout.buffer.write(fixture)
+    sys.stdout.buffer.flush()
+if not os.getenv("DELAY_BLOCK"):
+    print("tcpdump: listening on any, link-type LINUX_SLL2", file=sys.stderr, flush=True)
 if os.getenv("WAIT_FOR_EOF"):
     time.sleep(0.1)
     stop(0, None)
@@ -183,11 +193,24 @@ signal.pause()
         data = frame()
         rows = [(t * NS, data, len(data)) for t in range(2, 6)]
         events = "".join(evidence(0, stamp=i * NS, tid=i) for i in range(1, 5))
-        output = self.capture(rows, events, window=1, end=4 * NS)
+        output = self.capture(rows, events, window=1, end=5 * NS)
         packets = list(read_packets(output))
         self.assertEqual([r[:3] for r in packets], rows[-2:])
         self.assertIn("tid=3", packets[0][3])
         self.assertIn("tid=4", packets[1][3])
+
+    def test_delayed_block_cannot_shift_ring_past_stop(self):
+        # The delayed block spans enough time to overwrite both ring segments.
+        rows = [(t, b"frame", 5) for t in (4 * NS - 1, 4 * NS, 5 * NS, 5 * NS + 1,
+                                          6 * NS, 7 * NS)]
+        output = self.capture(rows, window=1, end=5 * NS, DELAY_BLOCK="1")
+        self.assertEqual([row[:3] for row in read_packets(output)], rows[1:3])
+
+    def test_buffered_stdout_is_drained_through_eof(self):
+        data = bytes(range(256)) * 1024
+        rows = [(2 * NS + i * 1000, data, len(data)) for i in range(6)]
+        output = self.capture(rows, nano=False, end=2 * NS + 4000, FLUSH_ON_STOP="1")
+        self.assertEqual([row[:3] for row in read_packets(output, nano=False)], rows[:5])
 
     def test_errors_cleanup_and_explicit_loss(self):
         self.assertFalse(self.capture([], PATH=str(self.bin_dir / "missing"), success=False).exists())
@@ -197,6 +220,6 @@ signal.pause()
         self.capture([], exists=True, success=False)
         self.capture([], WAIT_FOR_EOF="1", success=False)
         self.assertEqual(list(read_packets(self.capture([]))), [])
-        for options in ({"DROPS": "1"}, {"COUNT": "9"}):
+        for options in ({"DROPS": "1"}, {"IFDROPS": "1"}, {"COUNT": "9"}):
             output = self.capture([(2 * NS, b"frame", 5)], success=False, **options)
             self.assertEqual(next(read_packets(output))[1], b"frame")

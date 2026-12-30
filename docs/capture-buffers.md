@@ -40,6 +40,21 @@ WHERE t.name = 'cpufreq' AND c.value > 0 GROUP BY t.cpu ORDER BY t.cpu;
 `--skip-convert` 保留 JSONL 和原始系统文件。已安装 Python 的 `perfetto==0.57.2` 时会逐包检查，结果记入清单的 `packet_stream_checked`。搭配 `--trace-processor` 还会检查系统覆盖和导入错误，缺少校验条件时会提示。
 没有上报丢失不等于所有探针、过滤范围和硬件路径均有覆盖。
 
+## tcpdump 抓包缓冲
+
+`--tcpdump` 单独向 libpcap 请求 256 MiB 缓冲（`-B 262144`），不占用 BPF 的 perf 缓冲或导出队列配额。
+去掉 `--immediate-mode` 后，支持 [TPACKET_V3 的 Linux libpcap](https://github.com/the-tcpdump-group/libpcap/blob/libpcap-1.10.6/pcap-linux.c#L2812-L2853) 可以批量交付报文。标准输出也不再用 `-U` 逐包刷新。
+Linux 上尝试把读取管道设为 1 MiB，系统拒绝时保留原容量。实际抓包缓冲大小取决于设备和 libpcap。
+
+停止时先固定采集结束时间，再给 tcpdump 约 1.2 秒交付最后一批报文，期间并行处理 Perfetto 和 BPF 收尾。
+读取线程一直读到管道关闭。所有读到的报文都计入 tcpdump 输出数量核对，pcapng 只写入保留窗口内的报文。
+出现内核或接口丢包、输出计数不符时，命令仍返回非零。持续过载或超过等待时间的积压仍可能造成遗漏。
+
+开发机 PKC130 上用 4 个并发线程在隔离回环中突发发送 1,400 字节 UDP 负载，逐包核对序号和内容。
+每轮 4 万包，发送后等 1.3 秒再停，原参数两轮分别漏 13,952 和 10,746 包，仅将缓冲增至 128 MiB 仍漏 8,242 和 9,787 包。
+批量模式下，12 万包测试中单独加大标准 I/O 缓冲未稳定改善结果。20 万包、1 MiB 管道、等待 1.4 秒时，128 MiB 两轮均有内核丢包，256 MiB 两轮均为零。
+最终配置在发送完立即请求停止的测试中，三轮 4 万包和两轮 20 万包均收齐。结果仅覆盖该设备的回环抓包路径。
+
 ## 扩大缓冲区的代价
 
 perf 数据区内存约为 `CPU 缓冲区数量 × 页数 × 系统页大小`，每个 CPU 另有一页元数据。

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -25,11 +28,12 @@ static struct {
 	char path[PATH_MAX];
 	pid_t pid;
 	FILE *log;
-	pthread_t reader;
-	bool started, stopped, early_exit;
+	pthread_t reader, stopper;
+	bool started, draining, incomplete;
 	atomic_bool done;
 	atomic_int error;
-	uint64_t offset_ns, cutoff_ns, count;
+	atomic_uint_fast64_t end_ns;
+	uint64_t offset_ns, count;
 	struct pcap_header header;
 	struct perfetto_window frames;
 	struct packet_index index;
@@ -59,13 +63,20 @@ static void *drain_packets(void *arg)
 			err = -ENOMEM;
 	}
 	while (!err) {
+		uint64_t ts, end;
+
 		err = pcap_read_record(input, &dump.header, &frame->record, frame->bytes);
 		if (err <= 0)
 			break;
-		err = perfetto_window_write(&dump.frames, now_ns(CLOCK_MONOTONIC),
-					    frame, sizeof(*frame) + frame->record.captured);
-		if (!err)
-			dump.count++;
+		/* Count the entire pipe for check_counts(), but never let traffic
+		 * during shutdown rotate the last in-window segment away. */
+		dump.count++;
+		ts = pcap_timestamp_ns(&dump.header, &frame->record);
+		end = dump.end_ns;
+		err = 0;
+		if (!end || ts <= end)
+			err = perfetto_window_write(&dump.frames, ts, frame,
+						    sizeof(*frame) + frame->record.captured);
 	}
 	if (err)
 		dump.error = err;
@@ -83,6 +94,10 @@ static int start_child(void)
 
 	if (pipe(fds))
 		return -errno;
+#ifdef F_SETPIPE_SZ
+	/* Absorb short writer stalls. Restricted kernels can keep their default. */
+	(void)fcntl(fds[0], F_SETPIPE_SZ, 1024 * 1024);
+#endif
 	dump.pid = fork();
 	if (!dump.pid) {
 		close(fds[0]);
@@ -99,8 +114,9 @@ static int start_child(void)
 		(void)parent;
 #endif
 		close(fds[1]);
+		/* -B is in KiB. Allow Linux TPACKET_V3 batching and buffered stdout. */
 		execlp("tcpdump", "tcpdump", "-i", "any", "-nn", "-p", "-s", "0",
-		       "-B", "8192", "--immediate-mode", "-U", "-w", "-", (char *)NULL);
+		       "-B", "262144", "-w", "-", (char *)NULL);
 		_exit(errno == ENOENT ? 127 : 126);
 	}
 	err = errno;
@@ -212,20 +228,45 @@ bool tcpdump_failed(void)
 	return dump.started && (dump.done || dump.error);
 }
 
-void tcpdump_stop(uint64_t monotonic_ns)
+static void interrupt_child(void)
 {
-	uint64_t stop;
-
-	if (dump.pid <= 0 || dump.stopped)
-		return;
-	dump.stopped = true;
-	stop = monotonic_ns && dump.offset_ns ? monotonic_ns + dump.offset_ns :
-		now_ns(CLOCK_REALTIME);
-	if (stop > dump.frames.span_ns)
-		dump.cutoff_ns = stop - dump.frames.span_ns;
-	dump.early_exit = dump.done;
+	if (dump.done)
+		dump.incomplete = true;
 	if (kill(dump.pid, SIGINT))
-		dump.early_exit = true;
+		dump.incomplete = true;
+}
+
+/* SIGINT breaks libpcap's loop without reading a partially filled kernel
+ * block. Allow tcpdump's 1 s read timeout plus scheduling slack, in parallel
+ * with Perfetto shutdown and the BPF drain, outside the export lock. */
+static void *stop_after_drain(void *unused)
+{
+	struct timespec delay = { .tv_sec = 1, .tv_nsec = 200000000 };
+
+	(void)unused;
+	while (nanosleep(&delay, &delay) && errno == EINTR)
+		;
+	interrupt_child();
+	return NULL;
+}
+
+void tcpdump_stop(uint64_t realtime_ns)
+{
+	if (dump.pid <= 0 || dump.end_ns)
+		return;
+	dump.end_ns = realtime_ns ? realtime_ns : now_ns(CLOCK_REALTIME);
+	/* Startup failures and cancellations have no capture window to drain. */
+	if (realtime_ns && !dump.done && !dump.error) {
+		int err = pthread_create(&dump.stopper, NULL, stop_after_drain, NULL);
+
+		if (!err) {
+			dump.draining = true;
+			return;
+		}
+		fprintf(stderr, "cannot wait for buffered tcpdump packets: %s\n", strerror(err));
+		dump.incomplete = true;
+	}
+	interrupt_child();
 }
 
 static int reap_child(void)
@@ -274,7 +315,7 @@ static int publish_pcapng(void)
 		goto cleanup;
 	}
 	err = pcapng_write(out, &dump.header, &dump.frames, &dump.index,
-			   dump.cutoff_ns, &stats);
+			   dump.end_ns, &stats);
 	if (!err && (fflush(out) || fsync(fd)))
 		err = -errno;
 	if (fclose(out) && !err)
@@ -327,6 +368,8 @@ int tcpdump_finish(bool publish)
 
 	if (dump.pid > 0) {
 		tcpdump_stop(0);
+		if (dump.draining)
+			pthread_join(dump.stopper, NULL);
 		err = reap_child();
 	}
 	if (dump.started)
@@ -340,7 +383,7 @@ int tcpdump_finish(bool publish)
 		err = dump.error;
 	if (publish && dump.started && !err) {
 		err = publish_pcapng();
-		if (!err && (dump.early_exit || !check_counts(log)))
+		if (!err && (dump.incomplete || !check_counts(log)))
 			err = -ENOBUFS;
 	}
 	if (err && publish)

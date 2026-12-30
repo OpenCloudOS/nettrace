@@ -18,7 +18,7 @@
 ### Android arm64
 
 ```sh
-version=0.10.3
+version=0.10.4
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/anettrace-${version}-android-arm64-dual"
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/SHA256SUMS"
 grep " anettrace-${version}-android-arm64-dual$" SHA256SUMS | shasum -a 256 -c -
@@ -96,7 +96,9 @@ adb shell /data/local/tmp/anettrace --capture-trace --system-trace-only \
 
 ## 同步抓取 tcpdump
 
-设备端联合采集加 `--tcpdump` 后，Anettrace 从 `PATH` 启动支持 `--immediate-mode` 的 tcpdump，使用 `-i any -s 0` 抓取所有接口的完整报文。**`--uid`、`--tid` 等条件只限制 Anettrace 证据，pcapng 可能含其他应用的数据和敏感内容。** 默认不开启，仅系统模式不支持。
+设备端联合采集加 `--tcpdump` 后，Anettrace 从 `PATH` 启动 tcpdump，使用 `-i any -s 0` 抓取所有接口的完整报文。**`--uid`、`--tid` 等条件只限制 Anettrace 证据，pcapng 可能含其他应用的数据和敏感内容。** 默认不开启，仅系统模式不支持。
+
+为减少突发流量下的漏包，tcpdump 请求 [256 MiB 抓包缓冲](docs/capture-buffers.md#tcpdump-抓包缓冲)并批量输出。正常停止时预留约 1.2 秒读取尾包，按原始时间戳排除停止后的报文。
 
 NetworkToolbox 只需启动一次 Anettrace。等待 `begin trace...` 后进行测试，定时结束或向 Anettrace 发送 SIGINT / SIGTERM。等待进程退出，再取回 `--output` 指定的轨迹和同名 `.pcapng`。传目录或省略路径时可读取日志中的 `combined trace:` 和 `pcapng:`。两份文件都应使用新路径。环形模式保留最近的时长窗口。退出码非零表示采集未完整成功，即使已有输出也应提示用户检查日志。
 
